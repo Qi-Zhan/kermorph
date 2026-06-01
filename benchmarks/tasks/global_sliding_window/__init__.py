@@ -1,0 +1,2 @@
+"""Global sliding-window task."""
+

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# Local benchmark outputs and generated candidates.
+results/
+generated/
+
+# Downloaded papers and local paper drafts/build artifacts.
+papers/
+paper/
+
+# Tool/debug outputs.
+torch_compile_debug/

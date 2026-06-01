@@ -1,0 +1,2 @@
+"""Share question mask task."""
+

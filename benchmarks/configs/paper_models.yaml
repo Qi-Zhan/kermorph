@@ -1,0 +1,17 @@
+models:
+  llama2_7b:
+    q_heads: 32
+    kv_heads: 32
+    head_dim: 128
+    attention: MHA
+  qwen2_5_72b:
+    q_heads: 64
+    kv_heads: 8
+    head_dim: 128
+    attention: GQA
+  llama3_1_405b:
+    q_heads: 128
+    kv_heads: 8
+    head_dim: 128
+    attention: GQA
+

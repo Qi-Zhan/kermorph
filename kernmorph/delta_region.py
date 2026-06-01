@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch.fx import Graph, GraphModule, Node
+
+from kernmorph.graph_diff import OverlayGraph
+
+
+@dataclass(frozen=True)
+class DeltaRegion:
+    source_anchor: str
+    target_anchor: str
+    source_consumer: str
+    target_consumer: str
+    target_output: str
+    target_nodes: tuple[str, ...]
+
+    def summary(self) -> dict:
+        return {
+            "source_anchor": self.source_anchor,
+            "target_anchor": self.target_anchor,
+            "source_consumer": self.source_consumer,
+            "target_consumer": self.target_consumer,
+            "target_output": self.target_output,
+            "target_nodes": list(self.target_nodes),
+        }
+
+
+@dataclass(frozen=True)
+class DeltaSubgraph:
+    graph_module: GraphModule
+    placeholders: tuple[str, ...]
+    output: str
+
+
+def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
+    """Find target-only subgraphs inserted between matched source anchors."""
+    target_only = {node.target for node in overlay.nodes_with("target") if node.target is not None}
+    regions: list[DeltaRegion] = []
+
+    for source_anchor, target_anchor in overlay.matches.items():
+        for source_consumer in overlay.source.successors(source_anchor):
+            target_consumer = overlay.matches.get(source_consumer)
+            if target_consumer is None:
+                continue
+            if overlay.target.has_edge(target_anchor, target_consumer, "arg:0"):
+                continue
+
+            outputs = [
+                predecessor
+                for predecessor in overlay.target.predecessors(target_consumer)
+                if predecessor in target_only and overlay.target.reaches(target_anchor, predecessor)
+            ]
+            for target_output in outputs:
+                target_nodes = _collect_target_region_nodes(overlay, target_anchor, target_output, target_only)
+                if target_nodes:
+                    regions.append(
+                        DeltaRegion(
+                            source_anchor=source_anchor,
+                            target_anchor=target_anchor,
+                            source_consumer=source_consumer,
+                            target_consumer=target_consumer,
+                            target_output=target_output,
+                            target_nodes=tuple(target_nodes),
+                        )
+                    )
+
+    return regions
+
+
+def build_delta_subgraph(
+    target_graph_module: GraphModule,
+    region: DeltaRegion,
+    *,
+    compile_device: torch.device | str | None = None,
+) -> DeltaSubgraph:
+    """Build an FX module for the target-side delta region.
+
+    The target anchor becomes the first placeholder. Other external tensor inputs
+    become additional placeholders, which keeps this usable beyond attention masks.
+    """
+    target_nodes = {node.name: node for node in target_graph_module.graph.nodes}
+    output_node = target_nodes[region.target_output]
+    needed = _collect_needed_fx_nodes(output_node, region.target_anchor, set(region.target_nodes))
+
+    graph = Graph()
+    env: dict[Node, Node] = {}
+    placeholders: list[str] = []
+    device = torch.device(compile_device) if compile_device is not None else None
+
+    def placeholder_for(node: Node) -> Node:
+        if node in env:
+            return env[node]
+        name = "delta_input_0" if node.name == region.target_anchor else f"delta_input_{len(placeholders)}"
+        placeholders.append(node.name)
+        copied = graph.placeholder(name)
+        copied.meta.update(node.meta)
+        env[node] = copied
+        return copied
+
+    for node in target_graph_module.graph.nodes:
+        if node not in needed:
+            continue
+        if node.name == region.target_anchor or node.op == "placeholder":
+            placeholder_for(node)
+            continue
+
+        copied = graph.node_copy(
+            node,
+            lambda arg: placeholder_for(arg) if isinstance(arg, Node) and arg not in env else env[arg],
+        )
+        copied.args = _retarget_device(copied.args, device)
+        copied.kwargs = _retarget_device(copied.kwargs, device)
+        copied.meta.update(node.meta)
+        env[node] = copied
+
+    graph.output(env[output_node])
+    graph.lint()
+    return DeltaSubgraph(
+        graph_module=GraphModule(target_graph_module, graph, "delta_region"),
+        placeholders=tuple(placeholders),
+        output=region.target_output,
+    )
+
+
+def _collect_target_region_nodes(
+    overlay: OverlayGraph,
+    target_anchor: str,
+    target_output: str,
+    target_only: set[str],
+) -> list[str]:
+    target = overlay.target
+    collected: set[str] = set()
+
+    def visit(node_name: str) -> None:
+        if node_name == target_anchor:
+            return
+        if node_name not in target_only:
+            return
+        collected.add(node_name)
+        for predecessor in target.predecessors(node_name):
+            visit(predecessor)
+
+    visit(target_output)
+    return [
+        node_name
+        for node_name, node in sorted(target.nodes.items(), key=lambda item: item[1].topo_index)
+        if node_name in collected
+    ]
+
+
+def _collect_needed_fx_nodes(output_node: Node, anchor_name: str, region_nodes: set[str]) -> set[Node]:
+    needed: set[Node] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, Node):
+            if value in needed:
+                return
+            if value.name != anchor_name and value.name not in region_nodes and value.op != "placeholder":
+                return
+            needed.add(value)
+            for arg in value.args:
+                visit(arg)
+            for arg in value.kwargs.values():
+                visit(arg)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                visit(item)
+
+    visit(output_node)
+    return needed
+
+
+def _retarget_device(value: Any, device: torch.device | None) -> Any:
+    if device is None:
+        return value
+    if isinstance(value, torch.device):
+        return device
+    if isinstance(value, tuple):
+        return tuple(_retarget_device(item, device) for item in value)
+    if isinstance(value, list):
+        return [_retarget_device(item, device) for item in value]
+    if isinstance(value, dict):
+        return {key: _retarget_device(item, device) for key, item in value.items()}
+    return value
