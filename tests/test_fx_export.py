@@ -1,7 +1,9 @@
 from pathlib import Path
 
-from kernmorph.engine import KernMorph
-from kernmorph.fx_export import diff_task_fx_graphs, export_task_graphs
+from kernmorph.pipeline import KernMorph
+import pytest
+
+from kernmorph.fx_export import TaskGraphExportError, diff_task_fx_graphs, export_task_graphs
 
 
 def test_task_fx_export_uses_task_local_inputs_without_spec(tmp_path):
@@ -66,3 +68,21 @@ def test_repository_tasks_export_to_overlay():
         assert overlay.edges, task_dir.name
 
     assert not failures
+
+
+def test_task_fx_export_requires_kernmorph_input_hook(tmp_path):
+    (tmp_path / "source_reference.py").write_text("def source_reference(x): return x\n", encoding="utf-8")
+    (tmp_path / "reference.py").write_text("def reference(x): return x\n", encoding="utf-8")
+    (tmp_path / "inputs.py").write_text(
+        """
+import torch
+
+
+def make_inputs(spec, model, seq_len, dtype, device, seed):
+    return (torch.randn(4, device=device),)
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TaskGraphExportError, match="make_kernmorph_inputs"):
+        export_task_graphs(tmp_path)

@@ -3,14 +3,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 from pathlib import Path
 
-import kernmorph.patch_synthesis as patch_synthesis
-from kernmorph.patch_synthesis import (
+import kernmorph.synthesis as synthesis
+from kernmorph.synthesis import (
     ProgramCandidate,
     SynthesisConfig,
-    VerificationConfig,
+    SynthesisInputs,
     synthesize_candidate_for_task,
 )
-from kernmorph.synthesis_inputs import SynthesisInputs, collect_synthesis_inputs_for_task
+from kernmorph.pipeline import collect_synthesis_inputs_for_task
 
 
 class _StaticGenerator:
@@ -34,7 +34,6 @@ def test_synthesis_loop_reports_missing_default_candidate(tmp_path):
 
 def test_synthesis_loop_accepts_first_correct_candidate(tmp_path):
     synthesis_inputs = _make_simple_task(tmp_path)
-    config = SynthesisConfig(verification=VerificationConfig(device="cpu", dtype="fp32", seeds=(3, 5)))
     candidate_source = """
 def generated_kernel(x, params):
     return x + float(params["offset"])
@@ -43,7 +42,6 @@ def generated_kernel(x, params):
     synthesis = synthesize_candidate_for_task(
         synthesis_inputs,
         generator=_StaticGenerator(candidate_source),
-        config=config,
     )
 
     assert synthesis.status == "available"
@@ -51,7 +49,8 @@ def generated_kernel(x, params):
     assert synthesis.verification is not None
     assert synthesis.verification["status"] == "passed"
     assert len(synthesis.attempts) == 1
-    assert len(synthesis.verification["cases"]) == 2
+    assert len(synthesis.verification["cases"]) == 1
+    assert synthesis.verification["cases"][0]["label"] == "witness"
 
 
 def test_default_generator_uses_synthesis_inputs_hook(tmp_path, monkeypatch):
@@ -61,18 +60,20 @@ def test_default_generator_uses_synthesis_inputs_hook(tmp_path, monkeypatch):
     def fake_synthesize_candidate_source(inputs: SynthesisInputs, function_name: str) -> str:
         seen["inputs"] = inputs
         seen["function_name"] = function_name
+        seen["source_text"] = inputs.source_text
         return """
 def generated_kernel(x, params):
     return x + float(params["offset"])
 """
 
-    monkeypatch.setattr(patch_synthesis, "synthesize_candidate_source", fake_synthesize_candidate_source)
-    config = SynthesisConfig(verification=VerificationConfig(device="cpu", dtype="fp32"))
+    monkeypatch.setattr(synthesis, "synthesize_candidate_source", fake_synthesize_candidate_source)
 
-    synthesis = patch_synthesis.synthesize_candidate_for_task(synthesis_inputs, config=config)
+    result = synthesis.synthesize_candidate_for_task(synthesis_inputs, config=SynthesisConfig())
 
-    assert synthesis.status == "available"
-    assert seen == {"inputs": synthesis_inputs, "function_name": "generated_kernel"}
+    assert result.status == "available"
+    assert seen["inputs"] is synthesis_inputs
+    assert seen["function_name"] == "generated_kernel"
+    assert "run_kernmorph_source" in seen["source_text"]
 
 
 def _make_simple_task(task_dir: Path) -> SynthesisInputs:

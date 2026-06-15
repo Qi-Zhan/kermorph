@@ -1,7 +1,7 @@
-from kernmorph import KernMorph, collect_synthesis_inputs_for_task
+from kernmorph import KernMorph, collect_pipeline_evidence_for_task
 
 
-def test_collect_synthesis_inputs_includes_target_values_and_delta_lowerings(tmp_path):
+def test_collect_pipeline_evidence_includes_target_values_and_delta_lowerings(tmp_path):
     (tmp_path / "source.py").write_text(
         """
 def run_kernmorph_source(x, params):
@@ -43,15 +43,24 @@ def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=0, **kwargs):
         encoding="utf-8",
     )
 
-    synthesis_inputs = collect_synthesis_inputs_for_task(tmp_path, compile_inductor=False)
-    summary = synthesis_inputs.summary()
+    evidence = collect_pipeline_evidence_for_task(tmp_path, compile_inductor=False)
+    synthesis_inputs = evidence.synthesis_inputs
+    summary = evidence.summary()
 
-    assert synthesis_inputs.target_fx_values.by_name(synthesis_inputs.regions[0].target_output)
+    assert "run_kernmorph_source" in synthesis_inputs.source_text
+    assert summary["source"]["path"].endswith("source.py")
+    assert "text" not in summary["source"]
+    assert evidence.target_fx_values.by_name(evidence.regions[0].target_output)
     assert synthesis_inputs.delta_lowerings
     assert synthesis_inputs.delta_lowerings[0].status == "skipped"
     assert synthesis_inputs.delta_lowerings[0].placeholder_inputs
     assert summary["target_graph_value_capture"]["status"] == "available"
     assert summary["delta_lowerings"][0]["placeholder_values"]
+    text = evidence.to_text()
+    assert "Synthesis evidence for" in text
+    assert "Value correspondence:" in text
+    assert "Delta lowerings:" in text
+    assert "placeholders:" in text
 
 
 def test_engine_pipeline_uses_synthesis_input_collector(tmp_path):

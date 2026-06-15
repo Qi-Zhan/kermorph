@@ -26,13 +26,21 @@ itself as the method input and does not read `spec.py` to sample inputs.
 For FX export, `inputs.py` may define a method-local sampler:
 
 ```python
-def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=8, model=None):
+def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=16, model=None):
     ...
     return (...task inputs...)
 ```
 
 The repository tasks define this hook with task-local representative input
-configuration. If the hook is absent, KernMorph attempts the legacy
+configuration. The same returned tuple is used for FX export, FX value capture,
+source Triton interpretation, and delta lowering inputs. KernMorph does not
+centrally shrink or rewrite task inputs after sampling; tasks should choose
+small method inputs that preserve the structure needed for synthesis, such as
+multiple heads or multiple tiles, without using paper-scale benchmark sizes.
+Candidate verification during synthesis uses this same witness tuple; it does
+not generate extra seeds, shapes, or sequence lengths. Multi-size correctness
+and speedup checks belong to the benchmark runners, not the method input.
+If the hook is absent, KernMorph attempts the legacy
 `make_inputs` API with an empty config as a compatibility fallback; KernMorph
 still does not import or read `spec.py`.
 
@@ -70,16 +78,22 @@ source program.
 
 ## Current Skeleton
 
-The current implementation records this boundary in the returned pipeline
-summary and provides one generation entry point:
+The current implementation provides one generation entry point:
 
 ```bash
 python -m kernmorph.cli --task matmul_bias_gelu --output-dir generated/kernmorph
 ```
 
-When synthesis is unavailable, the generated candidate remains a placeholder.
-Current synthesis is intentionally unavailable; the generated file records the
-boundary while the graph/runtime evidence paths are developed.
+When synthesis returns a verified candidate, the CLI writes it and prints:
+
+```text
+output /.../generated/kernmorph/<task>/candidate.py
+```
+
+When synthesis is unavailable or no candidate passes verification, generation
+exits nonzero and does not write a placeholder. Use `--summary-only` for the
+human-readable evidence view, or `--json-output result.json` for the full
+pipeline record.
 
 ## FX Graph Overlay Diff
 
@@ -146,7 +160,13 @@ capture_source_triton_values   copied Triton assignment values from source.py's 
 infer_execution_correspondence value-based candidate matches between FX and Triton values
 collect_delta_lowerings        target-only FX regions lowered through Inductor when CUDA is available
 synthesize_candidate_source    hook for generating complete candidate source from SynthesisInputs
+verify_candidate               single witness-input check against reference.py
 ```
+
+The full graph overlay and FX value captures live in `PipelineEvidence` for
+debugging, summaries, and visualization. Patch synthesis receives only
+`SynthesisInputs`: the witness input, original `source.py` implementation,
+source Triton runtime capture, execution correspondence, and delta lowerings.
 
 Large runtime values stay in memory and are not written to disk. The CLI prints
 only summaries such as names, shapes, dtypes, counts, and candidate

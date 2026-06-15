@@ -60,5 +60,5 @@ def _kernmorph_model(model):
     return dict(_DEFAULT_KERNMORPH_MODEL) if model is None else model
 
 
-def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=8, model=None):
+def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=16, model=None):
     return make_inputs(_KERNMORPH_INPUT_CONFIG, _kernmorph_model(model), seq_len, dtype, device, seed)

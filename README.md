@@ -141,11 +141,17 @@ capture is task-local: each `source.py` exposes
 `run_kernmorph_source(*task_inputs)`, and KernMorph interprets whatever Triton
 kernel that entry point launches. Candidate synthesis already has a
 generate-and-check loop; the concrete mutation policy is the
-`synthesize_candidate_source(SynthesisInputs, ...)` hook:
+`synthesize_candidate_source(SynthesisInputs, ...)` hook. A successful generate
+prints the candidate path:
 
 ```bash
 uv run python -m kernmorph.cli --task causal --output-dir generated/kernmorph
+# output /.../generated/kernmorph/causal/candidate.py
 ```
+
+If synthesis has not produced a valid candidate, the command exits nonzero and
+does not write a placeholder. Use `--summary-only` to inspect collected
+evidence, or `--json-output result.json` to write the full pipeline record.
 
 Each task's `inputs.py` exposes `make_kernmorph_inputs(...)` for this export
 path, so FX sampling stays inside method inputs rather than consulting

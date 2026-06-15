@@ -40,11 +40,14 @@ def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    total_tokens = 16384
-    if total_tokens % seq_len != 0:
-        raise ValueError(f"seq_len={seq_len} does not divide total tokens {total_tokens}")
-
-    batch = total_tokens // seq_len
+    configured_batch = spec.get("batch")
+    if configured_batch is None:
+        total_tokens = 16384
+        if total_tokens % seq_len != 0:
+            raise ValueError(f"seq_len={seq_len} does not divide total tokens {total_tokens}")
+        batch = total_tokens // seq_len
+    else:
+        batch = int(configured_batch)
     q_heads = int(model["q_heads"])
     kv_heads = int(model["kv_heads"])
     head_dim = int(model["head_dim"])
@@ -61,12 +64,12 @@ def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
 
 
 _DEFAULT_KERNMORPH_MODEL = {"q_heads": 2, "kv_heads": 2, "head_dim": 16, "attention": "MHA"}
-_KERNMORPH_INPUT_CONFIG = {"mask": {"window_size": 512, "global_tokens": "auto_eighth"}}
+_KERNMORPH_INPUT_CONFIG = {"batch": 1, "mask": {"window_size": 512, "global_tokens": "auto_eighth"}}
 
 
 def _kernmorph_model(model):
     return dict(_DEFAULT_KERNMORPH_MODEL) if model is None else model
 
 
-def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=8, model=None):
+def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=17, seq_len=16, model=None):
     return make_inputs(_KERNMORPH_INPUT_CONFIG, _kernmorph_model(model), seq_len, dtype, device, seed)

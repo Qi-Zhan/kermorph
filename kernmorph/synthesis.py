@@ -5,7 +5,7 @@ import hashlib
 import importlib.util
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -13,8 +13,42 @@ from typing import Protocol
 
 import torch
 
-from kernmorph.pipeline_inputs import make_pipeline_example_inputs
-from kernmorph.synthesis_inputs import SynthesisInputs
+from kernmorph.delta_region import DeltaLowering
+from kernmorph.correspondence import ExecutionCorrespondence
+from kernmorph.source_runtime import SourceRuntimeCaptureResult
+
+
+@dataclass(frozen=True)
+class SynthesisInputs:
+    """Inputs consumed by patch synthesis."""
+
+    task_dir: Path
+    source_path: Path
+    source_text: str
+    example_inputs: tuple[Any, ...]
+    # Runtime witness from source.py's interpreted Triton program.
+    source_runtime: SourceRuntimeCaptureResult
+    # Numeric evidence linking source-reference FX nodes to source.py Triton vars.
+    correspondence: ExecutionCorrespondence
+    delta_lowerings: tuple[DeltaLowering, ...]
+
+    def summary(self) -> dict:
+        return {
+            "source": summarize_source(self.source_path, self.source_text),
+            "source_triton_value_capture": self.source_runtime.summary(),
+            "execution_correspondence": self.correspondence.summary(),
+            "delta_lowerings": [lowering.summary() for lowering in self.delta_lowerings],
+        }
+
+
+def summarize_source(path: Path, text: str) -> dict:
+    encoded = text.encode("utf-8")
+    return {
+        "path": str(path),
+        "lines": len(text.splitlines()),
+        "bytes": len(encoded),
+        "sha1": hashlib.sha1(encoded).hexdigest(),
+    }
 
 
 @dataclass(frozen=True)
@@ -31,17 +65,6 @@ class ProgramCandidate:
         if self.metadata:
             result["metadata"] = self.metadata
         return result
-
-
-@dataclass(frozen=True)
-class VerificationConfig:
-    """Controls candidate correctness checks during synthesis search."""
-
-    dtype: str = "fp16"
-    device: str = "auto"
-    seq_len: int = 8
-    seeds: tuple[int, ...] = (17,)
-    stop_on_first_failure: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,7 +116,6 @@ class SynthesisConfig:
     """Controls the outer enumerate-and-check synthesis loop."""
 
     max_candidates: int = 64
-    verification: VerificationConfig = field(default_factory=VerificationConfig)
 
 
 class CandidateGenerator(Protocol):
@@ -118,10 +140,7 @@ class SourcePatchCandidateGenerator:
 
 
 class CandidateVerifier:
-    """Runs generated candidates against the task reference on small samples."""
-
-    def __init__(self, config: VerificationConfig = VerificationConfig()) -> None:
-        self.config = config
+    """Runs generated candidates against the task reference on the witness input."""
 
     def verify(
         self,
@@ -136,25 +155,14 @@ class CandidateVerifier:
         except Exception as exc:  # noqa: BLE001 - verification setup errors are search results.
             return CandidateVerification(status="error", reason=str(exc))
 
-        cases: list[VerificationCaseResult] = []
-        for seed in self.config.seeds:
-            label = f"seed={seed},seq_len={self.config.seq_len},dtype={self.config.dtype}"
-            try:
-                task_inputs = make_pipeline_example_inputs(
-                    inputs.task_dir,
-                    device=self._device(),
-                    dtype=self.config.dtype,
-                    seed=seed,
-                    seq_len=self.config.seq_len,
-                )
-                result = self._verify_case(candidate_fn, reference_fn, metrics, task_inputs, label)
-            except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
-                result = VerificationCaseResult(status="error", label=label, reason=str(exc))
-            cases.append(result)
-            if self.config.stop_on_first_failure and not result.passed:
-                break
+        label = "witness"
+        try:
+            result = self._verify_case(candidate_fn, reference_fn, metrics, inputs.example_inputs, label)
+        except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
+            result = VerificationCaseResult(status="error", label=label, reason=str(exc))
 
-        passed = bool(cases) and all(case.passed for case in cases)
+        cases = (result,)
+        passed = result.passed
         return CandidateVerification(status="passed" if passed else "failed", cases=tuple(cases))
 
     def _verify_case(self, candidate_fn, reference_fn, metrics, task_inputs: tuple[Any, ...], label: str):
@@ -163,14 +171,9 @@ class CandidateVerifier:
         with torch.no_grad():
             expected = reference_fn(*reference_inputs)
             actual = candidate_fn(*candidate_inputs)
-        comparison = metrics.compare(actual, expected, self.config.dtype)
+        comparison = metrics.compare(actual, expected, _example_dtype_label(task_inputs))
         status = "passed" if bool(comparison.get("passed")) else "failed"
         return VerificationCaseResult(label=label, status=status, comparison=comparison)
-
-    def _device(self) -> str:
-        if self.config.device != "auto":
-            return self.config.device
-        return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 class ProgramSynthesisLoop:
@@ -184,7 +187,7 @@ class ProgramSynthesisLoop:
     ) -> None:
         self.config = config or SynthesisConfig()
         self.generator = generator or SourcePatchCandidateGenerator()
-        self.verifier = verifier or CandidateVerifier(self.config.verification)
+        self.verifier = verifier or CandidateVerifier()
 
     def run(self, inputs: SynthesisInputs, function_name: str) -> "CandidateSynthesis":
         attempts: list[dict[str, Any]] = []
@@ -255,9 +258,10 @@ def synthesize_candidate_source(
 ) -> str | None:
     """Synthesize a complete candidate module from collected evidence.
 
-    This is the concrete synthesis hook. `inputs` already contains graph delta,
-    FX values, source runtime values, execution correspondence, and Inductor
-    lowerings. A real strategy should return Python source defining
+    This is the concrete synthesis hook. `inputs` contains the single witness
+    input, original source.py text, source Triton runtime values, execution
+    correspondence, and lowered delta programs. Graph overlays and FX debug
+    captures stay outside this boundary. A real strategy should return Python source defining
     `function_name`; returning None means no candidate is available yet.
     """
     return None
@@ -317,3 +321,38 @@ def _clone_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _clone_value(item) for key, item in value.items()}
     return copy.deepcopy(value)
+
+
+def _example_dtype_label(task_inputs: tuple[Any, ...]) -> str:
+    for value in task_inputs:
+        dtype = _first_tensor_dtype(value)
+        if dtype is not None:
+            return _torch_dtype_label(dtype)
+    raise ValueError("witness input does not contain a tensor dtype for metrics.compare")
+
+
+def _first_tensor_dtype(value: Any) -> torch.dtype | None:
+    if torch.is_tensor(value):
+        return value.dtype
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            dtype = _first_tensor_dtype(item)
+            if dtype is not None:
+                return dtype
+    if isinstance(value, dict):
+        for item in value.values():
+            dtype = _first_tensor_dtype(item)
+            if dtype is not None:
+                return dtype
+    return None
+
+
+def _torch_dtype_label(dtype: torch.dtype) -> str:
+    labels = {
+        torch.float16: "fp16",
+        torch.bfloat16: "bf16",
+        torch.float32: "fp32",
+    }
+    if dtype not in labels:
+        raise ValueError(f"unsupported witness dtype for metrics.compare: {dtype}")
+    return labels[dtype]

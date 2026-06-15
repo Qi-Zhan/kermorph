@@ -1,8 +1,13 @@
-from kernmorph.engine import KernMorph
 from kernmorph.fx_export import TaskFxGraphs, TaskGraphExportError, diff_task_fx_graphs, export_task_graphs
 from kernmorph.graph_diff import DagEdge, DagNode, FxDag, OverlayEdge, OverlayGraph, OverlayNode
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES
-from kernmorph.synthesis_inputs import SynthesisInputs, collect_synthesis_inputs_for_task
+from kernmorph.pipeline import (
+    KernMorph,
+    PipelineEvidence,
+    collect_pipeline_evidence_for_task,
+    collect_synthesis_inputs_for_task,
+)
+from kernmorph.synthesis import CandidateSynthesis, ProgramCandidate, SynthesisConfig, SynthesisInputs
 from kernmorph.visualize import overlay_to_dot, print_overlay_dot
 from kernmorph.version import __version__
 
@@ -16,10 +21,15 @@ __all__ = [
     "OverlayEdge",
     "OverlayGraph",
     "OverlayNode",
+    "CandidateSynthesis",
+    "PipelineEvidence",
+    "ProgramCandidate",
     "SynthesisInputs",
+    "SynthesisConfig",
     "TaskFxGraphs",
     "TaskGraphExportError",
     "__version__",
+    "collect_pipeline_evidence_for_task",
     "collect_synthesis_inputs_for_task",
     "diff_task_fx_graphs",
     "export_task_graphs",

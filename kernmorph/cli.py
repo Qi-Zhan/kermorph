@@ -2,33 +2,55 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from benchmarks.lib.config import TASK_ROOT
-from kernmorph.engine import KernMorph
+from kernmorph.pipeline import KernMorph, SynthesisUnavailableError
 from kernmorph.tasks import resolve_task_dir
-
-
-def _print_json(record: dict) -> None:
-    print(json.dumps(record, indent=2, sort_keys=True))
 
 
 def generate(args) -> int:
     task_dir = resolve_task_dir(args.task, args.tasks_root)
     method = KernMorph()
-    result = method.generate(
-        task_dir=task_dir,
-        output_dir=args.output_dir,
-        function_name=args.function_name,
-        force=args.force,
-    )
+    if args.summary_only:
+        _write_evidence_summary(method, task_dir, args, default_print=True)
+        return 0
+
+    evidence_summary = _write_evidence_summary(method, task_dir, args)
+
+    try:
+        result = method.generate(
+            task_dir=task_dir,
+            output_dir=args.output_dir,
+            function_name=args.function_name,
+            force=args.force,
+        )
+    except FileExistsError as exc:
+        _write_json_output(args.json_output, {"status": "error", "reason": str(exc)})
+        print(f"error: {exc}", file=sys.stderr)
+        print("hint: pass --force to overwrite, or use --summary-only to inspect evidence.", file=sys.stderr)
+        return 2
+    except SynthesisUnavailableError as exc:
+        pipeline = getattr(exc, "pipeline", None)
+        error_record = {"status": "error", "reason": str(exc)}
+        if pipeline is not None:
+            error_record["pipeline"] = pipeline
+        _write_json_output(args.json_output, error_record)
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     visualization = _write_overlay_visualization(method, task_dir, args)
     if visualization:
         result["overlay_visualization"] = visualization
-    if not args.print_overlay_dot:
-        _print_json(result)
+    if evidence_summary:
+        result["evidence_summary"] = evidence_summary
+    _write_json_output(args.json_output, result)
+    if not (args.print_overlay_dot or args.print_evidence_summary):
+        print(f"output {result['candidate_path']}")
     return 0
 
 
@@ -49,6 +71,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--function-name", default="generated_kernel")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--summary-only",
+        action="store_true",
+        help="Print collected synthesis evidence without writing a generated candidate.",
+    )
+    parser.add_argument(
+        "--print-evidence-summary",
+        action="store_true",
+        help="Print a human-readable synthesis evidence summary.",
+    )
+    parser.add_argument(
+        "--evidence-summary",
+        type=Path,
+        help="Write a human-readable synthesis evidence summary.",
+    )
+    parser.add_argument(
+        "--json-output",
+        type=Path,
+        help="Write the full generation result JSON to this path.",
+    )
     parser.add_argument(
         "--print-overlay-dot",
         action="store_true",
@@ -83,6 +125,31 @@ def main(argv: list[str] | None = None) -> int:
     return generate(args)
 
 
+def _json_safe(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, tuple):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _write_json_output(path: Path | None, record: dict) -> None:
+    if path is None:
+        return
+    output = Path(path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(_json_safe(record), allow_nan=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+
+
 def _write_overlay_visualization(method: KernMorph, task_dir: Path, args) -> dict | None:
     if not (args.print_overlay_dot or args.overlay_dot or args.overlay_svg):
         return None
@@ -106,6 +173,27 @@ def _write_overlay_visualization(method: KernMorph, task_dir: Path, args) -> dic
     if args.print_overlay_dot:
         print(dot, end="")
         result["printed_dot"] = True
+
+    return result
+
+
+def _write_evidence_summary(method: KernMorph, task_dir: Path, args, default_print: bool = False) -> dict | None:
+    if not (default_print or args.print_evidence_summary or args.evidence_summary):
+        return None
+
+    text = method.collect_pipeline_evidence_for_task(task_dir).to_text()
+    result: dict[str, str | bool] = {}
+
+    if args.evidence_summary:
+        summary_path = Path(args.evidence_summary).resolve()
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(text, encoding="utf-8")
+        result["path"] = str(summary_path)
+
+    should_print = args.print_evidence_summary or (default_print and not args.evidence_summary)
+    if should_print:
+        print(text, end="")
+        result["printed"] = True
 
     return result
 

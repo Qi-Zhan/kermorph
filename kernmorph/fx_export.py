@@ -13,14 +13,6 @@ import torch
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
 
 
-DEFAULT_EXAMPLE_MODEL = {
-    "q_heads": 2,
-    "kv_heads": 2,
-    "head_dim": 16,
-    "attention": "MHA",
-}
-
-
 class TaskGraphExportError(RuntimeError):
     """Raised when a task cannot be exported to FX from method inputs alone."""
 
@@ -43,7 +35,7 @@ def export_task_graphs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 8,
+    seq_len: int = 16,
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> TaskFxGraphs:
@@ -77,7 +69,7 @@ def diff_task_fx_graphs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 8,
+    seq_len: int = 16,
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> OverlayGraph:
@@ -99,46 +91,26 @@ def make_example_inputs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 8,
+    seq_len: int = 16,
     model: dict[str, Any] | None = None,
 ) -> tuple[Any, ...]:
     """Build example inputs without reading spec.py or other evaluation files."""
-    inputs_module = _load_module(Path(task_dir).resolve() / "inputs.py")
-    if hasattr(inputs_module, "make_kernmorph_inputs"):
-        result = _call_with_supported_kwargs(
-            getattr(inputs_module, "make_kernmorph_inputs"),
-            {
-                "device": device,
-                "dtype": dtype,
-                "seed": seed,
-                "seq_len": seq_len,
-                "model": model,
-            },
-        )
-        return _normalize_inputs(result, "make_kernmorph_inputs")
+    inputs_path = Path(task_dir).resolve() / "inputs.py"
+    inputs_module = _load_module(inputs_path)
+    if not hasattr(inputs_module, "make_kernmorph_inputs"):
+        raise TaskGraphExportError(f"{inputs_path} must define make_kernmorph_inputs")
 
-    if hasattr(inputs_module, "make_inputs"):
-        try:
-            result = getattr(inputs_module, "make_inputs")(
-                {},
-                model or dict(DEFAULT_EXAMPLE_MODEL),
-                seq_len,
-                dtype,
-                device,
-                seed,
-            )
-        except Exception as exc:  # noqa: BLE001 - preserve task-local failure context.
-            raise TaskGraphExportError(
-                "inputs.py does not define make_kernmorph_inputs, and legacy "
-                "make_inputs could not run without spec.py. Add a task-local "
-                "make_kernmorph_inputs hook to sample method inputs without "
-                "reading spec.py."
-            ) from exc
-        return _normalize_inputs(result, "make_inputs")
-
-    raise TaskGraphExportError(
-        f"{Path(task_dir).resolve() / 'inputs.py'} must define make_kernmorph_inputs or make_inputs"
+    result = _call_with_supported_kwargs(
+        getattr(inputs_module, "make_kernmorph_inputs"),
+        {
+            "device": device,
+            "dtype": dtype,
+            "seed": seed,
+            "seq_len": seq_len,
+            "model": model,
+        },
     )
+    return _normalize_inputs(result, "make_kernmorph_inputs")
 
 
 def export_function_to_fx(

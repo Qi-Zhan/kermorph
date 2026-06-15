@@ -7,6 +7,7 @@ import torch
 from torch.fx import Graph, GraphModule, Node
 
 from kernmorph.graph_diff import OverlayGraph
+from kernmorph.inductor_bridge import InductorLoopBody
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,41 @@ class DeltaSubgraph:
     placeholders: tuple[str, ...]
     # Original target FX node name returned by the subgraph.
     output: str
+
+
+@dataclass(frozen=True)
+class DeltaLowering:
+    """Lowered representation of one candidate delta region."""
+
+    region: DeltaRegion
+    # FX module cut from the target graph.
+    subgraph: DeltaSubgraph
+    # Concrete tensor inputs for subgraph placeholders, derived from target FX values.
+    placeholder_inputs: tuple[torch.Tensor, ...] = ()
+    # Inductor object-level loop body when CUDA lowering succeeds.
+    loop_body: InductorLoopBody | None = None
+    status: str = "unavailable"
+    reason: str | None = None
+
+    def summary(self) -> dict:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "region": self.region.summary(),
+            "placeholders": list(self.subgraph.placeholders),
+            "placeholder_values": [
+                {
+                    "shape": list(tensor.shape),
+                    "dtype": str(tensor.dtype),
+                    "device": str(tensor.device),
+                }
+                for tensor in self.placeholder_inputs
+            ],
+        }
+        if self.reason:
+            result["reason"] = self.reason
+        if self.loop_body is not None:
+            result["inductor_loop"] = self.loop_body.summary()
+        return result
 
 
 def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
