@@ -10,27 +10,37 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ExecutionContext:
+    """Current interpreted Triton program instance."""
+
     grid: tuple[int, int, int] | None = None
     program_id: tuple[int, int, int] | None = None
 
 
 @dataclass(frozen=True)
 class ValueSnapshot:
+    """Copied value assigned inside an interpreted Triton function."""
+
     fn_name: str | None
     filename: str | None
     line: int | None
     name: str
+    # Which program instance produced this tile/scalar.
     program_id: tuple[int, int, int] | None
     grid: tuple[int, int, int] | None
+    # Scalar locals such as loop indices and constexprs captured near assignment.
     loop_vars: dict[str, Any]
     shape: tuple[int, ...]
     dtype: str
+    # Numpy/scalar copy of the runtime value.
     value: Any
 
 
 @dataclass
 class ValueCapture:
+    """All Triton assignment snapshots collected during one interpreted launch."""
+
     snapshots: list[ValueSnapshot] = field(default_factory=list)
+    # ContextVar token used to restore the previous active capture.
     _token: Any = field(default=None, repr=False, compare=False)
 
     def by_name(self, name: str) -> list[ValueSnapshot]:
@@ -66,7 +76,6 @@ def current_capture() -> ValueCapture | None:
 
 
 def set_execution_context(
-    *,
     grid: tuple[int, int, int] | None = None,
     program_id: tuple[int, int, int] | None = None,
 ) -> None:
@@ -86,11 +95,11 @@ def clear_execution_context() -> None:
 def capture_value(
     name: str,
     value: Any,
-    *,
     line: int | None = None,
     fn_name: str | None = None,
     filename: str | None = None,
 ) -> None:
+    """Copy one interpreter assignment into the active capture, if any."""
     capture = current_capture()
     if capture is None:
         return

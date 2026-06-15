@@ -1,47 +1,27 @@
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
 
 from benchmarks.lib.config import REPO_ROOT
-from kernmorph.correspondence import infer_execution_correspondence
-from kernmorph.fx_export import TaskGraphExportError, diff_task_fx_graphs, export_task_graphs
-from kernmorph.fx_values import capture_fx_values
+from kernmorph.fx_export import diff_task_fx_graphs
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES, read_method_inputs
 from kernmorph.patch_synthesis import synthesize_candidate_for_task
-from kernmorph.pipeline_inputs import make_pipeline_example_inputs
-from kernmorph.source_runtime import capture_source_triton_values_for_task
+from kernmorph.synthesis_inputs import SynthesisInputs, collect_synthesis_inputs_for_task
 
 
 class KernMorph:
-    def infer_graph_delta_from_fx(self, source_graph_module, target_graph_module) -> OverlayGraph:
+    """High-level orchestration for graph delta, runtime evidence, and synthesis."""
+
+    @staticmethod
+    def infer_graph_delta_from_fx(source_graph_module, target_graph_module) -> OverlayGraph:
+        """Diff two already-exported FX graphs into a shared overlay graph."""
         return diff_fx_graphs(source_graph_module, target_graph_module)
 
-    def infer_delta_from_fx(self, source_graph_module, target_graph_module) -> OverlayGraph:
-        return self.infer_graph_delta_from_fx(source_graph_module, target_graph_module)
-
-    def infer_graph_delta_for_task(self, task_dir: Path) -> OverlayGraph:
+    @staticmethod
+    def infer_graph_delta_for_task(task_dir: Path) -> OverlayGraph:
+        """Export a benchmark task's references and diff their FX graphs."""
         return diff_task_fx_graphs(task_dir)
-
-    def infer_delta_for_task(self, task_dir: Path) -> OverlayGraph:
-        return self.infer_graph_delta_for_task(task_dir)
-
-    def infer_delta(
-        self,
-        source_code: str,
-        source_reference_code: str,
-        reference_code: str,
-        inputs_code: str,
-    ) -> dict:
-        return {
-            "status": "placeholder",
-            "summary": "Delta inference is not implemented yet.",
-            "notes": [
-                "source.py, source_reference.py, reference.py, and inputs.py were read as source text.",
-                "spec.py and metrics.py were not read.",
-            ],
-        }
 
     def generate(
         self,
@@ -50,9 +30,10 @@ class KernMorph:
         function_name: str = "generated_kernel",
         force: bool = False,
     ) -> dict:
+        """Run the evidence pipeline and write the current candidate artifact."""
         task_dir = Path(task_dir).resolve()
         task_name = task_dir.name
-        method_inputs = read_method_inputs(task_dir)
+        read_method_inputs(task_dir)
         output_dir = Path(output_dir).resolve()
         task_output_dir = output_dir / task_name
         candidate_path = task_output_dir / "candidate.py"
@@ -62,8 +43,8 @@ class KernMorph:
             if existing:
                 raise FileExistsError(f"refusing to overwrite existing files: {existing}")
 
-        pipeline = self.run_pipeline_for_task(task_dir, method_inputs)
-        synthesis = synthesize_candidate_for_task(task_dir, function_name=function_name)
+        pipeline, synthesis_inputs = self._collect_pipeline_state(task_dir)
+        synthesis = synthesize_candidate_for_task(synthesis_inputs, function_name=function_name)
         pipeline["synthesis"] = synthesis.summary()
         candidate_source = synthesis.candidate_source or self._render_candidate(task_name, function_name)
         task_output_dir.mkdir(parents=True, exist_ok=True)
@@ -77,9 +58,20 @@ class KernMorph:
             "pipeline": pipeline,
         }
 
-    def run_pipeline_for_task(self, task_dir: Path, method_inputs: dict[str, str] | None = None) -> dict:
+    def run_pipeline_for_task(self, task_dir: Path) -> dict:
+        """Collect graph and execution evidence for one task without writing files."""
         task_dir = Path(task_dir).resolve()
-        method_inputs = method_inputs or read_method_inputs(task_dir)
+        read_method_inputs(task_dir)
+        pipeline, _ = self._collect_pipeline_state(task_dir)
+        return pipeline
+
+    def collect_synthesis_inputs_for_task(self, task_dir: Path) -> SynthesisInputs:
+        return collect_synthesis_inputs_for_task(task_dir)
+
+    def _collect_pipeline_state(
+        self,
+        task_dir: Path,
+    ) -> tuple[dict, SynthesisInputs]:
         pipeline: dict = {
             "boundary": {
                 "method_inputs": list(METHOD_INPUT_FILES),
@@ -89,42 +81,14 @@ class KernMorph:
             "graph_value_capture": {"status": "unavailable"},
             "source_triton_value_capture": {"status": "unavailable"},
             "execution_correspondence": {"status": "unavailable"},
-            "synthesis": {"status": "not_implemented"},
+            "delta_regions": [],
+            "delta_lowerings": [],
+            "synthesis": {"status": "not_run"},
         }
 
-        try:
-            example_inputs = make_pipeline_example_inputs(task_dir)
-            graphs = export_task_graphs(task_dir, example_inputs=example_inputs)
-            overlay = self.infer_graph_delta_from_fx(graphs.source_graph_module, graphs.target_graph_module)
-            pipeline["graph_delta"] = _overlay_summary(overlay)
-
-            graph_values = capture_fx_values(graphs.source_graph_module, example_inputs)
-            pipeline["graph_value_capture"] = graph_values.summary()
-
-            source_result = capture_source_triton_values_for_task(task_dir, example_inputs)
-            pipeline["source_triton_value_capture"] = source_result.summary()
-
-            if source_result.capture is not None:
-                correspondence = infer_execution_correspondence(graph_values, source_result.capture)
-                pipeline["execution_correspondence"] = correspondence.summary()
-            else:
-                pipeline["execution_correspondence"] = {
-                    "status": "unavailable",
-                    "reason": source_result.reason,
-                }
-        except TaskGraphExportError as exc:
-            delta = self.infer_delta(
-                method_inputs["source.py"],
-                method_inputs["source_reference.py"],
-                method_inputs["reference.py"],
-                method_inputs["inputs.py"],
-            )
-            pipeline["graph_delta"] = {
-                "status": "unavailable",
-                "reason": str(exc),
-                "fallback": delta,
-            }
-        return pipeline
+        synthesis_inputs = collect_synthesis_inputs_for_task(task_dir)
+        pipeline.update(synthesis_inputs.summary())
+        return pipeline, synthesis_inputs
 
     def _ensure_package_markers(self, output_dir: Path, task_output_dir: Path) -> None:
         repo_root = REPO_ROOT.resolve()
@@ -162,35 +126,9 @@ def {function_name}(*task_inputs):
 '''
 
 
-def _relative_or_absolute(path: Path, root: Path) -> Path:
-    try:
-        return path.relative_to(root)
-    except ValueError:
-        return path
-
-
 def _callable_path(candidate_path: Path, function_name: str) -> str | None:
     try:
         module_path = candidate_path.with_suffix("").relative_to(REPO_ROOT)
     except ValueError:
         return None
     return f"{'.'.join(module_path.parts)}:{function_name}"
-
-
-def _overlay_summary(overlay: OverlayGraph) -> dict:
-    node_counts = Counter(node.membership for node in overlay.nodes.values())
-    edge_counts = Counter(edge.membership for edge in overlay.edges)
-    return {
-        "status": "available",
-        "nodes": {
-            "source": node_counts["source"],
-            "target": node_counts["target"],
-            "both": node_counts["both"],
-        },
-        "edges": {
-            "source": edge_counts["source"],
-            "target": edge_counts["target"],
-            "both": edge_counts["both"],
-        },
-        "matches": len(overlay.matches),
-    }

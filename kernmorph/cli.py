@@ -88,7 +88,7 @@ def _write_overlay_visualization(method: KernMorph, task_dir: Path, args) -> dic
         return None
 
     name = args.overlay_name or f"{task_dir.name}_overlay"
-    dot = method.infer_delta_for_task(task_dir).to_dot(name=name, detail=args.overlay_detail)
+    dot = method.infer_graph_delta_for_task(task_dir).to_dot(name=name, detail=args.overlay_detail)
     result: dict[str, str | bool] = {"name": name, "detail": args.overlay_detail}
 
     if args.overlay_dot:

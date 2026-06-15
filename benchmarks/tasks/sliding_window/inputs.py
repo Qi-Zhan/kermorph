@@ -61,7 +61,7 @@ def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
 
 
 _DEFAULT_KERNMORPH_MODEL = {"q_heads": 2, "kv_heads": 2, "head_dim": 16, "attention": "MHA"}
-_KERNMORPH_INPUT_CONFIG = {"mask": {"window_size": 4}}
+_KERNMORPH_INPUT_CONFIG = {"mask": {"window_size": 512}}
 
 
 def _kernmorph_model(model):

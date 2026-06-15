@@ -1,5 +1,7 @@
 from kernmorph.triton.environment import (
     KernelUnwrapError,
+    interpret_callable,
+    interpret_callable_with_values,
     interpret_kernel,
     interpret_kernel_with_values,
     to_interpreted_function,
@@ -11,6 +13,8 @@ __all__ = [
     "KernelUnwrapError",
     "ValueCapture",
     "ValueSnapshot",
+    "interpret_callable",
+    "interpret_callable_with_values",
     "interpret_kernel",
     "interpret_kernel_with_values",
     "to_interpreted_function",

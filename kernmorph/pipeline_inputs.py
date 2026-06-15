@@ -19,7 +19,6 @@ DEFAULT_PIPELINE_MODEL = {
 
 def make_pipeline_example_inputs(
     task_dir: Path,
-    *,
     device: str = "cpu",
     dtype: str = "fp16",
     seed: int = 17,

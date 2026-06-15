@@ -531,6 +531,43 @@ class _attention(torch.autograd.Function):
 
 attention = _attention.apply
 
+
+def run_kernmorph_source(q, k, v, params):
+    q = q.detach().contiguous()
+    k = k.detach().contiguous()
+    v = v.detach().contiguous()
+    if q.dtype != torch.float16:
+        q = q.to(torch.float16)
+        k = k.to(torch.float16)
+        v = v.to(torch.float16)
+
+    batch, heads, seq_len, head_dim = (int(dim) for dim in q.shape)
+    block_m = min(8, seq_len)
+    block_n = min(8, seq_len, head_dim)
+    sm_scale = 1.0 / (head_dim ** 0.5)
+    output = torch.empty_like(q)
+    m_buffer = torch.empty((batch, heads, seq_len), dtype=torch.float32, device=q.device)
+    grid = (triton.cdiv(seq_len, block_m), batch * heads, 1)
+    _attn_fwd[grid](
+        sm_scale,
+        m_buffer,
+        batch,
+        heads,
+        q,
+        k,
+        v,
+        output,
+        N_CTX=seq_len,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        FP8_OUTPUT=False,
+        warp_specialize=False,
+        IS_HOPPER=False,
+    )
+    return output
+
+
 TORCH_HAS_FP8 = hasattr(torch, 'float8_e5m2')
 
 

@@ -39,3 +39,9 @@ def stencil_boundary_relu(x, coeffs, dilation: int = 2, block_n: int = 256):
     grid = (batch, triton.cdiv(n, block_n))
     _stencil_relu_kernel[grid](x, coeffs, out, n, dilation, BLOCK_N=block_n)
     return out
+
+
+def run_kernmorph_source(x, coeffs, params):
+    dilation = int(params["operation"]["dilation"])
+    block_n = min(256, triton.next_power_of_2(int(x.shape[1])))
+    return stencil_boundary_relu(x.contiguous(), coeffs.contiguous(), dilation=dilation, block_n=block_n)

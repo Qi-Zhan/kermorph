@@ -78,8 +78,8 @@ python -m kernmorph.cli --task matmul_bias_gelu --output-dir generated/kernmorph
 ```
 
 When synthesis is unavailable, the generated candidate remains a placeholder.
-For the first supported path, causal attention, KernMorph emits a patched copy
-of `source.py` instead of wrapping `reference.py`.
+Current synthesis is intentionally unavailable; the generated file records the
+boundary while the graph/runtime evidence paths are developed.
 
 ## FX Graph Overlay Diff
 
@@ -117,7 +117,7 @@ The task-level entry point wires this into the benchmark layout:
 ```python
 from kernmorph import KernMorph
 
-overlay = KernMorph().infer_delta_for_task("benchmarks/tasks/causal")
+overlay = KernMorph().infer_graph_delta_for_task("benchmarks/tasks/causal")
 ```
 
 This reads `source_reference.py`, `reference.py`, and `inputs.py`, exports the
@@ -141,34 +141,37 @@ The implemented stages are:
 ```text
 infer_graph_delta              FX overlay diff between source_reference.py and reference.py
 capture_graph_values           copied FX node values from source_reference.py
-capture_source_triton_values   copied Triton runtime assignment values from source.py
+capture_target_graph_values    copied FX node values from reference.py, used for delta lowering inputs
+capture_source_triton_values   copied Triton assignment values from source.py's run_kernmorph_source
 infer_execution_correspondence value-based candidate matches between FX and Triton values
-synthesize_triton_program      Inductor-guided prototype for causal score masking
+collect_delta_lowerings        target-only FX regions lowered through Inductor when CUDA is available
+synthesize_candidate_source    hook for generating complete candidate source from SynthesisInputs
 ```
 
 Large runtime values stay in memory and are not written to disk. The CLI prints
 only summaries such as names, shapes, dtypes, counts, and candidate
 correspondence pairs.
 
-The current synthesis prototype is Inductor-guided. It compiles the target-only
-FX delta region, intercepts Inductor `SchedulerNode` construction, reads the
-object-level `LoopBody` FX graph directly, and retargets its scalar expression
-into the existing Triton source scope. It does not parse Inductor debug text.
-The causal attention path currently lowers the masked-score delta into:
+`source.py` participates through a task-local executable entry point:
 
 ```python
-qk = tl.where(start_n + offs_n[None, :] <= offs_m[:, None], qk, -float("inf"))
+def run_kernmorph_source(*task_inputs):
+    ...
 ```
 
-and inserts it after `qk = tl.dot(q, k)` and before the online-softmax `tl.max`
-consumer.
+The runtime does not inspect task names or kernel-family-specific symbols such
+as `_attn_fwd` or `matmul_kernel`. The entry point maps the task inputs onto the
+source Triton launch, including explicit meta-parameters when the public wrapper
+normally relies on autotune or warmup. If a copied tutorial wrapper does not
+accept the benchmark's task-input tuple, `source.py` owns the small adapter or
+source-entry helper kernel; the central runtime remains task-agnostic.
 
 ## DOT Printing
 
 Overlay graphs can be printed in a Graphviz DOT style:
 
 ```python
-overlay = KernMorph().infer_delta_for_task("benchmarks/tasks/causal")
+overlay = KernMorph().infer_graph_delta_for_task("benchmarks/tasks/causal")
 overlay.print_dot(name="causal_overlay")
 ```
 
@@ -224,10 +227,12 @@ For value-based analysis, KernMorph can also execute the same kernel while
 copying assignment values produced during interpretation:
 
 ```python
-from kernmorph.triton import interpret_kernel_with_values
+from kernmorph.triton import interpret_callable_with_values, interpret_kernel_with_values
 
 capture = interpret_kernel_with_values(kernel, grid, *args, **meta_kwargs)
 qk_tiles = capture.by_name("qk")
+
+source_capture = interpret_callable_with_values(run_kernmorph_source, *task_inputs)
 ```
 
 Each captured value is a copy of the runtime value, tagged with the function

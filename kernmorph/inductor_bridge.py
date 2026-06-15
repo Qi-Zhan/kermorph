@@ -17,6 +17,8 @@ class InductorBridgeError(RuntimeError):
 
 @dataclass(frozen=True)
 class InductorExpr:
+    """Small serializable expression tree extracted from Inductor LoopBody FX."""
+
     op: str
     args: tuple[Any, ...] = ()
 
@@ -29,10 +31,16 @@ class InductorExpr:
 
 @dataclass(frozen=True)
 class InductorLoopBody:
+    """Object-level lowering of an isolated delta region by Inductor."""
+
+    # Loop symbols and their extents, as reported by Inductor.
     var_ranges: dict[str, str]
+    # Inductor index placeholders mapped to scalar index expressions.
     index_defs: dict[str, str]
+    # Buffer written by the captured store; usually the delta subgraph output.
     store_buffer: str
     store_index: Any
+    # Triton-like scalar/tensor expression that will become the patch grammar.
     store_value: Any
     kernel_name: str | None = None
 
@@ -96,7 +104,7 @@ def compile_fx_with_inductor_loop_body(
     return loop_bodies[0]
 
 
-def loop_body_from_inductor_object(loop_body: Any, *, kernel_name: str | None = None) -> InductorLoopBody:
+def loop_body_from_inductor_object(loop_body: Any, kernel_name: str | None = None) -> InductorLoopBody:
     index_defs = {name: str(expr) for name, expr in loop_body.indexing_exprs.items()}
     var_ranges = {str(symbol): str(size) for symbol, size in loop_body.var_ranges.items()}
     env: dict[torch.fx.Node, Any] = {}

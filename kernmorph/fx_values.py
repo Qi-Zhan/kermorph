@@ -11,16 +11,21 @@ from torch.fx import Interpreter
 
 @dataclass(frozen=True)
 class FxValueSnapshot:
+    """Copied value produced by one FX node during interpreter execution."""
+
     node_name: str
     op: str
     target: str
     shape: tuple[int, ...]
     dtype: str
+    # Numpy/scalar copy, never a live tensor. This keeps later matching side-effect free.
     value: Any
 
 
 @dataclass
 class FxValueCapture:
+    """All value snapshots from one FX GraphModule run."""
+
     snapshots: list[FxValueSnapshot] = field(default_factory=list)
 
     def by_name(self, node_name: str) -> list[FxValueSnapshot]:

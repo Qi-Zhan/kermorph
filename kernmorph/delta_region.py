@@ -11,11 +11,19 @@ from kernmorph.graph_diff import OverlayGraph
 
 @dataclass(frozen=True)
 class DeltaRegion:
+    """A target-only subgraph inserted between matched source/target anchors."""
+
+    # Matched node before the insertion in the source graph.
     source_anchor: str
+    # Corresponding matched node before the insertion in the target graph.
     target_anchor: str
+    # Matched consumer after the insertion in the source graph.
     source_consumer: str
+    # Corresponding matched consumer after the insertion in the target graph.
     target_consumer: str
+    # Last target-only node whose value feeds the target consumer.
     target_output: str
+    # Topologically ordered target-only nodes that implement the delta.
     target_nodes: tuple[str, ...]
 
     def summary(self) -> dict:
@@ -31,8 +39,12 @@ class DeltaRegion:
 
 @dataclass(frozen=True)
 class DeltaSubgraph:
+    """Executable FX module containing only one target-side delta region."""
+
     graph_module: GraphModule
+    # Original target FX node names bound to graph_module placeholders.
     placeholders: tuple[str, ...]
+    # Original target FX node name returned by the subgraph.
     output: str
 
 
@@ -74,7 +86,6 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
 def build_delta_subgraph(
     target_graph_module: GraphModule,
     region: DeltaRegion,
-    *,
     compile_device: torch.device | str | None = None,
 ) -> DeltaSubgraph:
     """Build an FX module for the target-side delta region.
@@ -94,7 +105,7 @@ def build_delta_subgraph(
     def placeholder_for(node: Node) -> Node:
         if node in env:
             return env[node]
-        name = "delta_input_0" if node.name == region.target_anchor else f"delta_input_{len(placeholders)}"
+        name = f"delta_input_{len(placeholders)}"
         placeholders.append(node.name)
         copied = graph.placeholder(name)
         copied.meta.update(node.meta)

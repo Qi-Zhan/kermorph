@@ -10,6 +10,12 @@ Membership = Literal["source", "target", "both"]
 
 @dataclass(frozen=True)
 class DagNode:
+    """A normalized FX node used by graph matching.
+
+    `label` is the match key, while `target` keeps the original callable/object
+    for later stages that need executable metadata.
+    """
+
     name: str
     label: str
     op: str
@@ -19,26 +25,36 @@ class DagNode:
     args: tuple[Any, ...] = ()
     kwargs: dict[str, Any] | None = None
     num_users: int = 0
+    # FX tensor_meta is preserved so later synthesis can recover shape/dtype
+    # for anchors without re-running graph analysis.
     tensor_meta: Any = None
 
 
 @dataclass(frozen=True)
 class DagEdge:
+    """A data-dependency edge between FX nodes."""
+
     src: str
     dst: str
+    # Role records how the value flows into the consumer, e.g. arg:0 or kw:mask.
+    # It prevents unrelated same-label nodes from matching through wrong inputs.
     role: str
 
 
 @dataclass
 class FxDag:
+    """A compact DAG view of an FX graph with cached reachability."""
+
     nodes: dict[str, DagNode]
     edges: list[DagEdge]
     in_edges: dict[str, list[DagEdge]]
     out_edges: dict[str, list[DagEdge]]
+    # Transitive closure used by anchor matching to preserve ordering constraints.
     reachable: dict[str, set[str]]
 
     @classmethod
     def from_graph_module(cls, graph_module: Any) -> "FxDag":
+        """Convert an FX GraphModule into a labeled data-dependency DAG."""
         nodes: dict[str, DagNode] = {}
         edges: list[DagEdge] = []
 
@@ -93,7 +109,10 @@ class FxDag:
 
 @dataclass(frozen=True)
 class OverlayNode:
+    """One node in the shared source/target overlay graph."""
+
     id: str
+    # Original node names in each side. One is None for source-only/target-only.
     source: str | None
     target: str | None
     label: str
@@ -102,18 +121,24 @@ class OverlayNode:
 
 @dataclass(frozen=True)
 class OverlayEdge:
+    """One data-dependency edge in the shared source/target overlay graph."""
+
     src: str
     dst: str
     role: str
     membership: Membership
+    # Keep original edges so synthesis can map overlay edges back to FX node names.
     source: DagEdge | None = None
     target: DagEdge | None = None
 
 
 @dataclass
 class OverlayGraph:
+    """Source and target DAGs plus their matched shared structure."""
+
     source: FxDag
     target: FxDag
+    # Mapping from source FX node name to target FX node name.
     matches: dict[str, str]
     nodes: dict[str, OverlayNode]
     edges: list[OverlayEdge]
@@ -179,6 +204,7 @@ class OverlayGraph:
 
 
 def diff_fx_graphs(source_graph_module: Any, target_graph_module: Any) -> OverlayGraph:
+    """Return one overlay graph with source/target/both node and edge membership."""
     source = FxDag.from_graph_module(source_graph_module)
     target = FxDag.from_graph_module(target_graph_module)
     matches = match_labeled_dags(source, target)
@@ -186,9 +212,12 @@ def diff_fx_graphs(source_graph_module: Any, target_graph_module: Any) -> Overla
 
 
 def match_labeled_dags(source: FxDag, target: FxDag) -> dict[str, str]:
+    """Approximate a maximum common subgraph with deterministic anchor growth."""
     matches: dict[str, str] = {}
     used_targets: set[str] = set()
 
+    # Unique labels are high-confidence anchors; later matches must preserve
+    # reachability against these anchors.
     for src_name, tgt_name in _initial_anchor_matches(source, target):
         matches[src_name] = tgt_name
         used_targets.add(tgt_name)
@@ -221,6 +250,7 @@ def match_labeled_dags(source: FxDag, target: FxDag) -> dict[str, str]:
 
 
 def build_overlay(source: FxDag, target: FxDag, matches: dict[str, str]) -> OverlayGraph:
+    """Merge two DAGs according to node matches and preserve unmatched structure."""
     reverse_matches = {target_name: source_name for source_name, target_name in matches.items()}
     nodes: dict[str, OverlayNode] = {}
     source_to_overlay: dict[str, str] = {}

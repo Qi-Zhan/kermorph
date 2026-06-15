@@ -45,7 +45,7 @@ def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=0):
     )
 
     graphs = export_task_graphs(tmp_path)
-    overlay = KernMorph().infer_delta_for_task(tmp_path)
+    overlay = KernMorph().infer_graph_delta_for_task(tmp_path)
 
     assert graphs.tensor_arg_count == 1
     assert any("aten::relu" in node.label for node in overlay.nodes_with("both"))

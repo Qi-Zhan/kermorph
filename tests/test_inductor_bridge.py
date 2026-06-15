@@ -6,7 +6,6 @@ from torch._inductor.loop_body import LoopBody
 from torch._inductor.virtualized import V
 
 from kernmorph.inductor_bridge import loop_body_from_inductor_object
-from kernmorph.patch_synthesis import retarget_score_tile_patch
 
 
 class _SizeVars:
@@ -18,7 +17,7 @@ class _Graph:
     sizevars = _SizeVars()
 
 
-def test_loop_body_object_and_retarget_causal_patch():
+def test_loop_body_object_capture():
     def body(index):
         p0, p1 = index
         keep = V.ops.index_expr(p1, torch.int64) <= V.ops.index_expr(p0, torch.int64)
@@ -38,9 +37,5 @@ def test_loop_body_object_and_retarget_causal_patch():
     assert captured.var_ranges == {"p0": "8", "p1": "8"}
     assert captured.index_defs["index0"] == "p1"
     assert captured.index_defs["index1"] == "p0"
-
-    triton_patch = retarget_score_tile_patch(captured, target_variable="qk")
-
-    assert triton_patch == (
-        "qk = tl.where(start_n + offs_n[None, :] <= offs_m[:, None], qk, -float(\"inf\"))"
-    )
+    assert captured.store_buffer == "buf0"
+    assert captured.store_value.op == "where"

@@ -65,6 +65,22 @@ def interpret_kernel_with_values(kernel: Any, grid, *args, **kwargs):
     return capture
 
 
+def interpret_callable(fn, *args, **kwargs):
+    """Execute a Python source wrapper with Triton kernels interpreted locally."""
+    with interpreted_globals(fn):
+        return fn(*args, **kwargs)
+
+
+def interpret_callable_with_values(fn, *args, **kwargs):
+    """Execute a source wrapper and return copied Triton assignment values."""
+    capture = start_capture()
+    try:
+        interpret_callable(fn, *args, **kwargs)
+    finally:
+        stop_capture(capture)
+    return capture
+
+
 def is_triton_kernel_object(value: Any) -> bool:
     return isinstance(value, _TRITON_KERNEL_TYPES)
 
@@ -74,6 +90,8 @@ def interpreted_globals(fn) -> Iterator[None]:
     """Temporarily replace jit/autotune globals with local interpreted functions."""
     globals_dict = fn.__globals__
     replacements: dict[str, Any] = {}
+    # Wrappers such as run_kernmorph_source call Triton kernels by their module
+    # globals. Replacing those globals keeps the wrapper code unchanged.
     for name, value in list(globals_dict.items()):
         if is_triton_kernel_object(value):
             replacements[name] = value

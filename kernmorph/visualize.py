@@ -24,7 +24,6 @@ _EDGE_STYLE = {
 
 def overlay_to_dot(
     overlay: OverlayGraph,
-    *,
     name: str = "overlay",
     max_label_chars: int = 160,
     detail: OverlayDetail = "compact",
@@ -52,7 +51,6 @@ def overlay_to_dot(
 
 def print_overlay_dot(
     overlay: OverlayGraph,
-    *,
     name: str = "overlay",
     max_label_chars: int = 160,
     detail: OverlayDetail = "compact",
@@ -65,7 +63,6 @@ def print_overlay_dot(
 def _render_node(
     overlay: OverlayGraph,
     node: OverlayNode,
-    *,
     max_label_chars: int,
     detail: OverlayDetail,
 ) -> str:
@@ -103,7 +100,6 @@ def _edge_label(edge: OverlayEdge) -> str:
 def _node_record_fields(
     overlay: OverlayGraph,
     node: OverlayNode,
-    *,
     max_label_chars: int,
     detail: OverlayDetail,
 ) -> list[str]:
@@ -143,7 +139,6 @@ def _node_record_fields(
 def _arg_fields(
     source_node: DagNode | None,
     target_node: DagNode | None,
-    *,
     max_label_chars: int,
     detail: OverlayDetail,
 ) -> list[str]:
@@ -184,7 +179,6 @@ def _num_users_field(source_node: DagNode | None, target_node: DagNode | None) -
 def _tensor_meta_fields(
     source_node: DagNode | None,
     target_node: DagNode | None,
-    *,
     max_label_chars: int,
 ) -> list[str]:
     primary = source_node or target_node

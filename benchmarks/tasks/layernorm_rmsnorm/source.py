@@ -297,6 +297,35 @@ class LayerNorm(torch.autograd.Function):
 layer_norm = LayerNorm.apply
 
 
+def run_kernmorph_source(x, residual, weight, bias, params):
+    x = x.detach().contiguous()
+    weight = weight.detach().contiguous()
+    bias = bias.detach().contiguous()
+    eps = float(params["operation"]["eps"])
+    y = torch.empty_like(x)
+    x_arg = x.reshape(-1, x.shape[-1])
+    M, N = (int(dim) for dim in x_arg.shape)
+    mean = torch.empty((M,), dtype=torch.float32, device=x.device)
+    rstd = torch.empty((M,), dtype=torch.float32, device=x.device)
+    block_size = triton.next_power_of_2(N)
+    num_warps = min(max(block_size // 256, 1), 8)
+    _layer_norm_fwd_fused[(M,)](
+        x_arg,
+        y,
+        weight,
+        bias,
+        mean,
+        rstd,
+        x_arg.stride(0),
+        N,
+        eps,
+        BLOCK_SIZE=block_size,
+        num_warps=num_warps,
+        num_ctas=1,
+    )
+    return y
+
+
 def test_layer_norm(M, N, dtype, eps=1e-5, device=DEVICE):
     # create data
     x_shape = (M, N)
@@ -370,9 +399,6 @@ def bench_layer_norm(M, N, dtype, provider, mode='backward', eps=1e-5, device=DE
                                                      grad_to_none=[x], rep=500)
     return gbps(ms), gbps(max_ms), gbps(min_ms)
 
-
-test_layer_norm(1151, 8192, torch.float16)
-bench_layer_norm.run(save_path='.', print_data=True)
 
 # %%
 # References

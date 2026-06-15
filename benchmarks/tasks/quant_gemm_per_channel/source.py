@@ -140,7 +140,7 @@ def supports_block_scaling():
     return (is_cuda() and torch.cuda.get_device_capability()[0] in [10, 11]) or is_hip_cdna4()
 
 
-if is_cuda() and torch.cuda.get_device_capability()[0] in [10, 11]:
+if __name__ == "__main__" and is_cuda() and torch.cuda.get_device_capability()[0] in [10, 11]:
     from triton._C.libtriton import nvidia
     cublas_workspace = torch.empty(32 * 1024 * 1024, device="cuda", dtype=torch.uint8)
     cublas = nvidia.cublas.CublasLt(cublas_workspace)
@@ -270,6 +270,70 @@ def block_scaled_matmul(a_desc, a_scale_desc, b_desc, b_scale_desc, dtype_dst, M
         rep_n,
         rep_k,
         configs["num_stages"],
+    )
+    return output
+
+
+@triton.jit
+def _kernmorph_quant_source_kernel(
+    a,
+    qweight,
+    scales,
+    output,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+
+    for start_k in range(0, K, BLOCK_K):
+        k_idx = start_k + offs_k
+        a_vals = tl.load(
+            a + offs_m[:, None] * K + k_idx[None, :],
+            mask=(offs_m[:, None] < M) & (k_idx[None, :] < K),
+            other=0.0,
+        ).to(tl.float32)
+        q_vals = tl.load(
+            qweight + k_idx[:, None] * N + offs_n[None, :],
+            mask=(k_idx[:, None] < K) & (offs_n[None, :] < N),
+            other=0,
+        ).to(tl.float32)
+        scale_vals = tl.load(scales + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
+        acc += tl.dot(a_vals, q_vals * scale_vals[None, :])
+
+    tl.store(output + offs_m[:, None] * N + offs_n[None, :], acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+
+def run_kernmorph_source(a, qweight, scales, zero_points, bias, params):
+    a = a.detach().contiguous()
+    qweight = qweight.detach().contiguous()
+    scales = scales.detach().contiguous()
+    M, K = (int(dim) for dim in a.shape)
+    N = int(qweight.shape[1])
+    output = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    block_m = min(16, triton.next_power_of_2(M))
+    block_n = min(16, triton.next_power_of_2(N))
+    block_k = min(32, triton.next_power_of_2(K))
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _kernmorph_quant_source_kernel[grid](
+        a,
+        qweight,
+        scales,
+        output,
+        M,
+        K,
+        N,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
     )
     return output
 

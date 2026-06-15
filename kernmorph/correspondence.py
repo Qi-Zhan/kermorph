@@ -15,20 +15,26 @@ MAX_MATCH_ERROR = 0.05
 
 @dataclass(frozen=True)
 class CorrespondenceMatch:
+    """A value-based candidate match between an FX node and a Triton variable."""
+
     fx_name: str
     triton_name: str
     fx_fn: str | None
     triton_fn: str | None
     fx_line: int | None
     triton_line: int | None
+    # Program instance and loop locals identify the exact source tile/value.
     program_id: tuple[int, int, int] | None
     loop_vars: dict[str, Any]
+    # exact/squeezed/tile; not semantic proof, only numeric evidence.
     match_kind: str
     error: float
 
 
 @dataclass
 class ExecutionCorrespondence:
+    """Collection of runtime evidence linking graph values to source variables."""
+
     matches: list[CorrespondenceMatch] = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -57,6 +63,7 @@ def infer_execution_correspondence(
     fx_values: FxValueCapture,
     triton_values: ValueCapture,
 ) -> ExecutionCorrespondence:
+    """Greedily match FX values to copied Triton runtime values by numeric equality."""
     matches: list[CorrespondenceMatch] = []
     used_triton_ids: set[int] = set()
 
@@ -98,6 +105,7 @@ def infer_execution_correspondence(
 
 
 def _match_snapshot_pair(fx_value: Any, triton_value: Any) -> tuple[str | None, float]:
+    """Compare whole tensors first, then squeezed tensors, then tile windows."""
     fx_array = _as_array(fx_value)
     triton_array = _as_array(triton_value)
     if fx_array is None or triton_array is None:

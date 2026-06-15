@@ -175,6 +175,24 @@ def softmax(x):
     return y
 
 
+def run_kernmorph_source(x, mask, params):
+    x = x.detach().contiguous()
+    n_rows, n_cols = (int(dim) for dim in x.shape)
+    y = torch.empty_like(x)
+    block_size = triton.next_power_of_2(n_cols)
+    softmax_kernel[(n_rows, 1, 1)](
+        y,
+        x,
+        x.stride(0),
+        y.stride(0),
+        n_rows,
+        n_cols,
+        BLOCK_SIZE=block_size,
+        num_stages=1,
+    )
+    return y
+
+
 # %%
 # Unit Test
 # ---------
@@ -182,12 +200,6 @@ def softmax(x):
 # %%
 # We make sure that we test our kernel on a matrix with an irregular number of rows and columns.
 # This will allow us to verify that our padding mechanism works.
-
-torch.manual_seed(0)
-x = torch.randn(1823, 781, device=DEVICE)
-y_triton = softmax(x)
-y_torch = torch.softmax(x, axis=1)
-assert torch.allclose(y_triton, y_torch), (y_triton, y_torch)
 
 # %%
 # As expected, the results are identical.
@@ -225,8 +237,6 @@ def benchmark(M, N, provider):
     gbps = lambda ms: 2 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
     return gbps(ms)
 
-
-benchmark.run(show_plots=True, print_data=True)
 
 # %%
 # In the above plot, we can see that:

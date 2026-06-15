@@ -27,15 +27,19 @@ class TaskGraphExportError(RuntimeError):
 
 @dataclass(frozen=True)
 class TaskFxGraphs:
+    """FX exports for one benchmark task under a single input sample."""
+
     source_graph_module: Any
     target_graph_module: Any
+    # Full task input tuple, including non-tensor params that torch.export does
+    # not see directly but references still close over through the adapter.
     example_inputs: tuple[Any, ...]
+    # Number of top-level tensor inputs passed to the exported GraphModules.
     tensor_arg_count: int
 
 
 def export_task_graphs(
     task_dir: Path,
-    *,
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
@@ -43,6 +47,7 @@ def export_task_graphs(
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> TaskFxGraphs:
+    """Load task-local references and export both to FX from the same inputs."""
     task_dir = Path(task_dir).resolve()
     source_fn = _load_callable(task_dir / "source_reference.py", "source_reference")
     target_fn = _load_callable(task_dir / "reference.py", "reference")
@@ -69,7 +74,6 @@ def export_task_graphs(
 
 def diff_task_fx_graphs(
     task_dir: Path,
-    *,
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
@@ -77,6 +81,7 @@ def diff_task_fx_graphs(
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> OverlayGraph:
+    """Convenience wrapper for the common export-then-overlay path."""
     graphs = export_task_graphs(
         task_dir,
         device=device,
@@ -91,13 +96,13 @@ def diff_task_fx_graphs(
 
 def make_example_inputs(
     task_dir: Path,
-    *,
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
     seq_len: int = 8,
     model: dict[str, Any] | None = None,
 ) -> tuple[Any, ...]:
+    """Build example inputs without reading spec.py or other evaluation files."""
     inputs_module = _load_module(Path(task_dir).resolve() / "inputs.py")
     if hasattr(inputs_module, "make_kernmorph_inputs"):
         result = _call_with_supported_kwargs(
@@ -139,9 +144,9 @@ def make_example_inputs(
 def export_function_to_fx(
     fn: Callable[..., Any],
     example_inputs: tuple[Any, ...],
-    *,
     name: str,
 ) -> Any:
+    """Trace a task function while keeping non-tensor task inputs fixed."""
     tensor_args = tuple(value for value in example_inputs if torch.is_tensor(value))
     if not tensor_args:
         raise TaskGraphExportError(f"{name} has no top-level tensor inputs to export")
@@ -155,6 +160,8 @@ def export_function_to_fx(
 
 
 class _TaskFunctionModule(torch.nn.Module):
+    """Adapter that lets torch.export see only tensor arguments."""
+
     def __init__(self, fn: Callable[..., Any], example_inputs: tuple[Any, ...]):
         super().__init__()
         self._fn = fn

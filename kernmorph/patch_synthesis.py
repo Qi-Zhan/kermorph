@@ -1,240 +1,319 @@
 from __future__ import annotations
 
-import ast
-from dataclasses import dataclass
+import copy
+import hashlib
+import importlib.util
+import sys
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import Any
+from typing import Protocol
 
 import torch
 
-from kernmorph.delta_region import build_delta_subgraph, find_replacement_regions
-from kernmorph.fx_export import export_task_graphs
-from kernmorph.fx_values import FxValueCapture
-from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
-from kernmorph.inductor_bridge import (
-    InductorBridgeError,
-    InductorExpr,
-    InductorLoopBody,
-    compile_fx_with_inductor_loop_body,
-)
 from kernmorph.pipeline_inputs import make_pipeline_example_inputs
+from kernmorph.synthesis_inputs import SynthesisInputs
+
+
+@dataclass(frozen=True)
+class ProgramCandidate:
+    """One concrete program proposed by a synthesis strategy."""
+
+    name: str
+    source: str
+    # Strategy-specific evidence, e.g. region id, grammar rule, or patch text.
+    metadata: dict[str, Any] | None = None
+
+    def summary(self) -> dict:
+        result: dict[str, Any] = {"name": self.name}
+        if self.metadata:
+            result["metadata"] = self.metadata
+        return result
+
+
+@dataclass(frozen=True)
+class VerificationConfig:
+    """Controls candidate correctness checks during synthesis search."""
+
+    dtype: str = "fp16"
+    device: str = "auto"
+    seq_len: int = 8
+    seeds: tuple[int, ...] = (17,)
+    stop_on_first_failure: bool = True
+
+
+@dataclass(frozen=True)
+class VerificationCaseResult:
+    """Correctness result for one generated input sample."""
+
+    label: str
+    status: str
+    comparison: dict[str, Any] | None = None
+    reason: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "passed"
+
+    def summary(self) -> dict:
+        result: dict[str, Any] = {"label": self.label, "status": self.status}
+        if self.comparison:
+            result["comparison"] = self.comparison
+        if self.reason:
+            result["reason"] = self.reason
+        return result
+
+
+@dataclass(frozen=True)
+class CandidateVerification:
+    """Aggregate correctness result for one candidate program."""
+
+    status: str
+    cases: tuple[VerificationCaseResult, ...] = ()
+    reason: str | None = None
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "passed"
+
+    def summary(self) -> dict:
+        result: dict[str, Any] = {
+            "status": self.status,
+            "cases": [case.summary() for case in self.cases],
+        }
+        if self.reason:
+            result["reason"] = self.reason
+        return result
+
+
+@dataclass(frozen=True)
+class SynthesisConfig:
+    """Controls the outer enumerate-and-check synthesis loop."""
+
+    max_candidates: int = 64
+    verification: VerificationConfig = field(default_factory=VerificationConfig)
+
+
+class CandidateGenerator(Protocol):
+    """Enumerates candidate programs from synthesis inputs."""
+
+    def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
+        ...
+
+
+class SourcePatchCandidateGenerator:
+    """Default synthesis strategy: turn collected evidence into candidate code."""
+
+    def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
+        candidate_source = synthesize_candidate_source(inputs, function_name=function_name)
+        if candidate_source is None:
+            return
+        yield ProgramCandidate(
+            name="source_patch",
+            source=candidate_source,
+            metadata={"strategy": "source_patch"},
+        )
+
+
+class CandidateVerifier:
+    """Runs generated candidates against the task reference on small samples."""
+
+    def __init__(self, config: VerificationConfig = VerificationConfig()) -> None:
+        self.config = config
+
+    def verify(
+        self,
+        candidate: ProgramCandidate,
+        inputs: SynthesisInputs,
+        function_name: str,
+    ) -> CandidateVerification:
+        reference_fn = _load_callable_from_file(inputs.task_dir / "reference.py", "reference")
+        metrics = _load_module_from_file(inputs.task_dir / "metrics.py")
+        try:
+            candidate_fn = _load_candidate_function(candidate.source, function_name, candidate.name)
+        except Exception as exc:  # noqa: BLE001 - verification setup errors are search results.
+            return CandidateVerification(status="error", reason=str(exc))
+
+        cases: list[VerificationCaseResult] = []
+        for seed in self.config.seeds:
+            label = f"seed={seed},seq_len={self.config.seq_len},dtype={self.config.dtype}"
+            try:
+                task_inputs = make_pipeline_example_inputs(
+                    inputs.task_dir,
+                    device=self._device(),
+                    dtype=self.config.dtype,
+                    seed=seed,
+                    seq_len=self.config.seq_len,
+                )
+                result = self._verify_case(candidate_fn, reference_fn, metrics, task_inputs, label)
+            except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
+                result = VerificationCaseResult(status="error", label=label, reason=str(exc))
+            cases.append(result)
+            if self.config.stop_on_first_failure and not result.passed:
+                break
+
+        passed = bool(cases) and all(case.passed for case in cases)
+        return CandidateVerification(status="passed" if passed else "failed", cases=tuple(cases))
+
+    def _verify_case(self, candidate_fn, reference_fn, metrics, task_inputs: tuple[Any, ...], label: str):
+        reference_inputs = _clone_task_inputs(task_inputs)
+        candidate_inputs = _clone_task_inputs(task_inputs)
+        with torch.no_grad():
+            expected = reference_fn(*reference_inputs)
+            actual = candidate_fn(*candidate_inputs)
+        comparison = metrics.compare(actual, expected, self.config.dtype)
+        status = "passed" if bool(comparison.get("passed")) else "failed"
+        return VerificationCaseResult(label=label, status=status, comparison=comparison)
+
+    def _device(self) -> str:
+        if self.config.device != "auto":
+            return self.config.device
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class ProgramSynthesisLoop:
+    """Classic enumerate-and-check synthesis loop."""
+
+    def __init__(
+        self,
+        generator: CandidateGenerator | None = None,
+        verifier: CandidateVerifier | None = None,
+        config: SynthesisConfig | None = None,
+    ) -> None:
+        self.config = config or SynthesisConfig()
+        self.generator = generator or SourcePatchCandidateGenerator()
+        self.verifier = verifier or CandidateVerifier(self.config.verification)
+
+    def run(self, inputs: SynthesisInputs, function_name: str) -> "CandidateSynthesis":
+        attempts: list[dict[str, Any]] = []
+        candidates = self.generator.generate(inputs, function_name)
+        for index, candidate in enumerate(candidates):
+            if index >= self.config.max_candidates:
+                return CandidateSynthesis(
+                    status="unavailable",
+                    reason=f"candidate limit reached: {self.config.max_candidates}",
+                    attempts=tuple(attempts),
+                )
+            verification = self.verifier.verify(candidate, inputs, function_name)
+            attempts.append(
+                {
+                    "candidate": candidate.summary(),
+                    "verification": verification.summary(),
+                }
+            )
+            if verification.passed:
+                return CandidateSynthesis(
+                    status="available",
+                    candidate_source=candidate.source,
+                    verification=verification.summary(),
+                    attempts=tuple(attempts),
+                )
+
+        reason = "candidate generator produced no candidates" if not attempts else "no candidate passed verification"
+        return CandidateSynthesis(status="unavailable", reason=reason, attempts=tuple(attempts))
 
 
 @dataclass(frozen=True)
 class CandidateSynthesis:
+    """Result of the source mutation stage."""
+
     status: str
     candidate_source: str | None = None
+    # Explains unavailable/failed synthesis without raising through generate().
     reason: str | None = None
-    patch: str | None = None
-    region: dict | None = None
-    inductor_loop: dict | None = None
+    verification: dict | None = None
+    attempts: tuple[dict[str, Any], ...] = ()
 
     def summary(self) -> dict:
         result: dict[str, Any] = {"status": self.status}
         if self.reason:
             result["reason"] = self.reason
-        if self.patch:
-            result["patch"] = self.patch
-        if self.region:
-            result["region"] = self.region
-        if self.inductor_loop:
-            result["inductor_loop"] = self.inductor_loop
+        if self.verification:
+            result["verification"] = self.verification
+        if self.attempts:
+            result["attempts"] = list(self.attempts)
         return result
 
 
 def synthesize_candidate_for_task(
-    task_dir: Path,
-    *,
+    synthesis_inputs: SynthesisInputs,
     function_name: str = "generated_kernel",
-    overlay: OverlayGraph | None = None,
-    graph_values: FxValueCapture | None = None,
+    generator: CandidateGenerator | None = None,
+    verifier: CandidateVerifier | None = None,
+    config: SynthesisConfig | None = None,
 ) -> CandidateSynthesis:
-    task_dir = Path(task_dir).resolve()
-    source_path = task_dir / "source.py"
-    if not source_path.is_file():
-        return CandidateSynthesis(status="unavailable", reason=f"missing source.py: {source_path}")
+    """Run the synthesis search framework over the collected evidence."""
+    loop = ProgramSynthesisLoop(generator=generator, verifier=verifier, config=config)
+    return loop.run(synthesis_inputs, function_name)
 
+
+def synthesize_candidate_source(
+    inputs: SynthesisInputs,
+    function_name: str,
+) -> str | None:
+    """Synthesize a complete candidate module from collected evidence.
+
+    This is the concrete synthesis hook. `inputs` already contains graph delta,
+    FX values, source runtime values, execution correspondence, and Inductor
+    lowerings. A real strategy should return Python source defining
+    `function_name`; returning None means no candidate is available yet.
+    """
+    return None
+
+
+def _load_candidate_function(source: str, function_name: str, candidate_name: str):
+    digest = hashlib.sha1(f"{candidate_name}\n{source}".encode("utf-8")).hexdigest()[:12]
+    module_name = f"_kernmorph_candidate_{digest}"
+    module = ModuleType(module_name)
+    module.__file__ = f"<{module_name}>"
+    sys.modules[module_name] = module
+    exec(compile(source, module.__file__, "exec"), module.__dict__)
     try:
-        example_inputs = make_pipeline_example_inputs(task_dir)
-        graphs = export_task_graphs(task_dir, example_inputs=example_inputs)
-        overlay = overlay or diff_fx_graphs(graphs.source_graph_module, graphs.target_graph_module)
-        regions = find_replacement_regions(overlay)
-        region = _select_score_replacement_region(overlay, regions)
-        if region is None:
-            return CandidateSynthesis(status="unavailable", reason="no single-output score replacement region found")
-
-        subgraph = build_delta_subgraph(graphs.target_graph_module, region, compile_device="cuda")
-        anchor_shape = _target_anchor_shape(overlay, region)
-        anchor_dtype = _target_anchor_dtype(overlay, region)
-        example = torch.randn(anchor_shape, device="cuda", dtype=anchor_dtype)
-        loop_body = compile_fx_with_inductor_loop_body(subgraph.graph_module, (example,))
-        inline_patch = retarget_score_tile_patch(loop_body, target_variable="qk")
-        candidate = patch_attention_source(source_path.read_text(encoding="utf-8"), inline_patch, function_name)
-        return CandidateSynthesis(
-            status="available",
-            candidate_source=candidate,
-            patch=inline_patch,
-            region=region.summary(),
-            inductor_loop=loop_body.summary(),
-        )
-    except (InductorBridgeError, RuntimeError, ValueError, SyntaxError) as exc:
-        return CandidateSynthesis(status="unavailable", reason=str(exc))
+        candidate_fn = getattr(module, function_name)
+    except AttributeError as exc:
+        raise AttributeError(f"candidate {candidate_name!r} does not define {function_name}()") from exc
+    if not callable(candidate_fn):
+        raise TypeError(f"candidate {candidate_name!r}:{function_name} is not callable")
+    return candidate_fn
 
 
-def retarget_score_tile_patch(loop_body: InductorLoopBody, *, target_variable: str) -> str:
-    expr = _simplify_where(loop_body.store_value)
-    value = _emit_triton_expr(expr, target_variable=target_variable)
-    return f"{target_variable} = {value}"
+def _load_callable_from_file(path: Path, function_name: str):
+    module = _load_module_from_file(path)
+    try:
+        fn = getattr(module, function_name)
+    except AttributeError as exc:
+        raise AttributeError(f"{path} must define {function_name}()") from exc
+    if not callable(fn):
+        raise TypeError(f"{path}:{function_name} is not callable")
+    return fn
 
 
-def patch_attention_source(source: str, inline_patch: str, function_name: str) -> str:
-    tree = ast.parse(source)
-    insert_after_line = _find_qk_dot_line(tree)
-    lines = source.splitlines()
-    indent = _line_indent(lines[insert_after_line - 1])
-    lines.insert(insert_after_line, f"{indent}{inline_patch}")
-    patched = "\n".join(lines) + "\n"
-    return patched + _render_generated_kernel_wrapper(function_name)
+def _load_module_from_file(path: Path) -> ModuleType:
+    if not path.is_file():
+        raise FileNotFoundError(f"missing module file: {path}")
+    digest = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
+    module_name = f"_kernmorph_verify_{path.stem}_{digest}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not load module from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _select_score_replacement_region(overlay: OverlayGraph, regions):
-    for region in regions:
-        output = overlay.target.nodes[region.target_output]
-        anchor = overlay.target.nodes[region.target_anchor]
-        consumer = overlay.target.nodes[region.target_consumer]
-        if (
-            "masked_fill" in output.target_name
-            and "aten::mul" in anchor.target_name
-            and "softmax" in consumer.target_name
-        ):
-            return region
-    return regions[0] if regions else None
+def _clone_task_inputs(inputs: tuple[Any, ...]) -> tuple[Any, ...]:
+    return tuple(_clone_value(value) for value in inputs)
 
 
-def _target_anchor_shape(overlay: OverlayGraph, region) -> tuple[int, ...]:
-    meta = overlay.target.nodes[region.target_anchor].tensor_meta
-    if meta is None or not hasattr(meta, "shape"):
-        raise ValueError(f"target anchor {region.target_anchor} has no tensor shape metadata")
-    return tuple(int(dim) for dim in meta.shape)
-
-
-def _target_anchor_dtype(overlay: OverlayGraph, region) -> torch.dtype:
-    meta = overlay.target.nodes[region.target_anchor].tensor_meta
-    dtype = getattr(meta, "dtype", torch.float32)
-    return dtype if isinstance(dtype, torch.dtype) else torch.float32
-
-
-def _simplify_where(expr: Any) -> Any:
-    if not (isinstance(expr, InductorExpr) and expr.op == "where" and len(expr.args) == 3):
-        return expr
-    cond, true_value, false_value = expr.args
-    if isinstance(cond, InductorExpr) and cond.op == "logical_not":
-        return InductorExpr("where", (cond.args[0], false_value, true_value))
-    return expr
-
-
-def _emit_triton_expr(expr: Any, *, target_variable: str) -> str:
-    if isinstance(expr, InductorExpr):
-        args = expr.args
-        if expr.op == "index":
-            return _emit_index_expr(str(args[0]))
-        if expr.op == "load":
-            return target_variable
-        if expr.op == "constant":
-            return _emit_constant(args[0])
-        if expr.op == "where":
-            cond = _emit_triton_expr(args[0], target_variable=target_variable)
-            true_value = _emit_triton_expr(args[1], target_variable=target_variable)
-            false_value = _emit_triton_expr(args[2], target_variable=target_variable)
-            return f"tl.where({cond}, {true_value}, {false_value})"
-        if expr.op in {"le", "lt", "ge", "gt", "eq"}:
-            op = {"le": "<=", "lt": "<", "ge": ">=", "gt": ">", "eq": "=="}[expr.op]
-            return (
-                f"{_emit_triton_expr(args[0], target_variable=target_variable)} "
-                f"{op} "
-                f"{_emit_triton_expr(args[1], target_variable=target_variable)}"
-            )
-        if expr.op in {"add", "sub", "mul", "truediv", "div"}:
-            op = {"add": "+", "sub": "-", "mul": "*", "truediv": "/", "div": "/"}[expr.op]
-            return (
-                f"({_emit_triton_expr(args[0], target_variable=target_variable)} "
-                f"{op} "
-                f"{_emit_triton_expr(args[1], target_variable=target_variable)})"
-            )
-        if expr.op == "logical_not":
-            return f"~({_emit_triton_expr(args[0], target_variable=target_variable)})"
-        if expr.op in {"logical_and", "bitwise_and", "and_"}:
-            return (
-                f"({_emit_triton_expr(args[0], target_variable=target_variable)}) "
-                f"& ({_emit_triton_expr(args[1], target_variable=target_variable)})"
-            )
-        if expr.op in {"logical_or", "bitwise_or", "or_"}:
-            return (
-                f"({_emit_triton_expr(args[0], target_variable=target_variable)}) "
-                f"| ({_emit_triton_expr(args[1], target_variable=target_variable)})"
-            )
-        if expr.op == "sigmoid":
-            return f"tl.sigmoid({_emit_triton_expr(args[0], target_variable=target_variable)})"
-        if expr.op == "tanh":
-            return f"tl.libdevice.tanh({_emit_triton_expr(args[0], target_variable=target_variable)})"
-    if isinstance(expr, str):
-        return expr
-    return _emit_constant(expr)
-
-
-def _emit_index_expr(expr: str) -> str:
-    stripped = expr.strip()
-    if stripped == "p0":
-        return "offs_m[:, None]"
-    if stripped == "p1":
-        return "start_n + offs_n[None, :]"
-    if stripped.startswith("index"):
-        return stripped
-    return stripped.replace("p0", "offs_m[:, None]").replace("p1", "start_n + offs_n[None, :]")
-
-
-def _emit_constant(value: Any) -> str:
-    if value == "-inf":
-        return '-float("inf")'
-    if isinstance(value, float) and value == float("-inf"):
-        return '-float("inf")'
-    return repr(value)
-
-
-def _find_qk_dot_line(tree: ast.AST) -> int:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_attn_fwd_inner":
-            for child in ast.walk(node):
-                if _is_qk_dot_assign(child):
-                    return int(child.lineno)
-    raise ValueError("could not locate qk = tl.dot(...) in _attn_fwd_inner")
-
-
-def _is_qk_dot_assign(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
-        return False
-    target = node.targets[0]
-    if not isinstance(target, ast.Name) or target.id != "qk":
-        return False
-    value = node.value
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and value.func.attr == "dot"
-        and isinstance(value.func.value, ast.Name)
-        and value.func.value.id == "tl"
-    )
-
-
-def _line_indent(line: str) -> str:
-    return line[: len(line) - len(line.lstrip())]
-
-
-def _render_generated_kernel_wrapper(function_name: str) -> str:
-    return f'''
-
-def {function_name}(q, k, v, params=None, warp_specialize=True):
-    import math
-
-    return attention(q, k, v, 1.0 / math.sqrt(q.shape[-1]), warp_specialize)
-'''
+def _clone_value(value: Any) -> Any:
+    if torch.is_tensor(value):
+        return value.detach().clone()
+    if isinstance(value, tuple):
+        return tuple(_clone_value(item) for item in value)
+    if isinstance(value, list):
+        return [_clone_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _clone_value(item) for key, item in value.items()}
+    return copy.deepcopy(value)
