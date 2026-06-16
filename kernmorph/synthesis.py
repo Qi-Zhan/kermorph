@@ -5,16 +5,16 @@ import copy
 import hashlib
 import importlib.util
 import linecache
+import math
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import combinations, product
+from itertools import product
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from typing import Protocol
 
-import numpy as np
 import torch
 
 from kernmorph.delta_region import DeltaLowering
@@ -151,6 +151,7 @@ class _ReplacementSite:
     output_name: str
     consumer_node_id: SourceNodeId
     dropped_node_ids: tuple[SourceNodeId, ...]
+    load_expr_candidates: tuple[ast.expr, ...]
 
 
 class CandidateGenerator(Protocol):
@@ -343,6 +344,8 @@ def enumerate_synthesis_patches(
 ) -> Iterable[SynthesisPatch]:
     """Enumerate source value-flow splice candidates from compiled delta programs."""
     del function_name
+    failures: list[str] = []
+    any_yielded = False
     for lowering_index, lowering in enumerate(inputs.delta_lowerings):
         if lowering.loop_body is None:
             continue
@@ -351,32 +354,53 @@ def enumerate_synthesis_patches(
             helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
             helper_function = _compile_delta_helper_function(helper_name, computation)
         except UnsupportedDeltaSemanticsError as exc:
-            raise UnsupportedSynthesisError(str(exc)) from exc
-        yielded = False
-        for splice in _enumerate_replacement_delta_splices(inputs, computation, lowering, helper_name):
-            yielded = True
-            yield SynthesisPatch(
-                splices=(splice,),
-                helper_functions=(helper_function,),
-                metadata={
-                    "strategy": "delta_helper_compiler",
-                    "delta_region": lowering.region.summary(),
-                    "delta_computation": computation.summary(),
-                },
+            failures.append(f"{lowering.region.target_output}: {exc}")
+            continue
+
+        lowering_yielded = False
+        branch_failures: list[str] = []
+
+        try:
+            for splice in _enumerate_replacement_delta_splices(inputs, computation, lowering, helper_name):
+                lowering_yielded = True
+                any_yielded = True
+                yield SynthesisPatch(
+                    splices=(splice,),
+                    helper_functions=(helper_function,),
+                    metadata={
+                        "strategy": "delta_helper_compiler",
+                        "delta_region": lowering.region.summary(),
+                        "delta_computation": computation.summary(),
+                    },
+                )
+        except UnsupportedSynthesisError as exc:
+            branch_failures.append(str(exc))
+
+        try:
+            for splice in _enumerate_delta_splices(inputs, computation, lowering, helper_name):
+                lowering_yielded = True
+                any_yielded = True
+                yield SynthesisPatch(
+                    splices=(splice,),
+                    helper_functions=(helper_function,),
+                    metadata={
+                        "strategy": "delta_helper_compiler",
+                        "delta_region": lowering.region.summary(),
+                        "delta_computation": computation.summary(),
+                    },
+                )
+        except UnsupportedSynthesisError as exc:
+            branch_failures.append(str(exc))
+
+        if not lowering_yielded:
+            failures.append(
+                f"{lowering.region.target_output}: "
+                + (branch_failures[0] if branch_failures else "no source binding candidates for compiled delta")
             )
-        for splice in _enumerate_delta_splices(inputs, computation, lowering, helper_name):
-            yielded = True
-            yield SynthesisPatch(
-                splices=(splice,),
-                helper_functions=(helper_function,),
-                metadata={
-                    "strategy": "delta_helper_compiler",
-                    "delta_region": lowering.region.summary(),
-                    "delta_computation": computation.summary(),
-                },
-            )
-        if not yielded:
-            raise UnsupportedSynthesisError("no source binding candidates for compiled delta")
+    if not any_yielded and failures:
+        raise UnsupportedSynthesisError("no source binding candidates for compiled delta; " + "; ".join(failures[:5]))
+
+
 
 
 def _enumerate_delta_splices(
@@ -385,6 +409,8 @@ def _enumerate_delta_splices(
     lowering: DeltaLowering,
     helper_name: str,
 ) -> Iterable[DeltaSplice]:
+    if lowering.region.kind != "insertion":
+        return
     failures: list[str] = []
     yielded = False
     for slot in _source_slot_candidates(inputs, computation, lowering):
@@ -420,7 +446,7 @@ def _enumerate_replacement_delta_splices(
             site = _replacement_site_for_slot(inputs.source_program, input_slot, lowering, consumer_arg_index)
             if site is None:
                 continue
-            for load_bindings in _ranked_load_bindings_for_replacement(inputs, computation, lowering, input_slot):
+            for load_bindings in _load_binding_candidates_for_replacement(computation, site):
                 for index_bindings in _index_binding_candidates(inputs, computation, lowering, input_slot):
                     yield _build_replacement_delta_splice(
                         computation,
@@ -518,6 +544,14 @@ def _replacement_site_for_slot(
                 output_name=output_name,
                 consumer_node_id=consumer_node_id,
                 dropped_node_ids=dropped_node_ids,
+                load_expr_candidates=_replacement_load_expr_candidates(
+                    source_program,
+                    block,
+                    producer_index,
+                    boundary_index,
+                    input_slot.value_name,
+                    input_slot.producer_node_id,
+                ),
             )
     return None
 
@@ -653,11 +687,9 @@ def _load_bindings_for_slot(computation: DeltaComputation, slot: SourceValueSlot
     }
 
 
-def _ranked_load_bindings_for_replacement(
-    inputs: SynthesisInputs,
+def _load_binding_candidates_for_replacement(
     computation: DeltaComputation,
-    lowering: DeltaLowering,
-    slot: SourceValueSlot,
+    site: _ReplacementSite,
 ) -> Iterable[dict[str, ast.expr]]:
     load_buffers = sorted(_collect_load_buffers(computation.value))
     if not load_buffers:
@@ -667,86 +699,74 @@ def _ranked_load_bindings_for_replacement(
         raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
 
     placeholder = _load_placeholder(load_buffers[0])
-    for expr in _ranked_source_value_exprs(inputs, lowering, slot):
-        yield {placeholder: expr}
+    for expr in site.load_expr_candidates:
+        yield {placeholder: copy.deepcopy(expr)}
 
 
-def _ranked_source_value_exprs(
-    inputs: SynthesisInputs,
-    lowering: DeltaLowering,
-    slot: SourceValueSlot,
-) -> list[ast.expr]:
-    slot_snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
-    if slot_snapshot is None:
-        return [ast.Name(id=slot.value_name, ctx=ast.Load())]
-
-    candidates = _source_value_expr_candidates(inputs, slot, slot_snapshot)
-    target = _target_anchor_array(lowering)
-    if target is None:
-        return [expr for expr, _value in candidates]
-
-    scored = [
-        (_best_tile_error(value, target), index, expr)
-        for index, (expr, value) in enumerate(candidates)
-    ]
-    scored.sort(key=lambda item: (item[0], item[1]))
-    return [expr for _score, _index, expr in scored]
-
-
-def _source_value_expr_candidates(
-    inputs: SynthesisInputs,
-    slot: SourceValueSlot,
-    slot_snapshot: ValueSnapshot,
-) -> list[tuple[ast.expr, np.ndarray]]:
-    base_value = _as_float_array(slot_snapshot.value)
-    if base_value is None:
-        return [(ast.Name(id=slot.value_name, ctx=ast.Load()), np.asarray(0.0))]
-
-    candidates: list[tuple[ast.expr, np.ndarray]] = []
+def _replacement_load_expr_candidates(
+    source_program: SourceProgram,
+    block: list[ast.stmt],
+    producer_index: int,
+    boundary_index: int,
+    input_name: str,
+    producer_node_id: SourceNodeId,
+) -> tuple[ast.expr, ...]:
+    available_names = set(_in_scope_names(source_program, producer_node_id))
+    available_names.add(input_name)
+    candidates: list[ast.expr] = []
     seen: set[str] = set()
 
-    def add(expr: ast.expr, value: np.ndarray) -> None:
-        key = ast.unparse(ast.fix_missing_locations(copy.deepcopy(expr)))
+    def add(expr: ast.expr) -> None:
+        key = ast.dump(expr, include_attributes=False)
         if key in seen:
             return
         seen.add(key)
-        candidates.append((expr, value))
+        candidates.append(copy.deepcopy(expr))
 
-    base_expr = ast.Name(id=slot.value_name, ctx=ast.Load())
-    add(base_expr, base_value)
+    source_constants = _source_float_constants(source_program)
+    for stmt in block[producer_index + 1 : boundary_index]:
+        for value in _reassignment_values(stmt, input_name):
+            for expr in _available_input_subexpressions(value, input_name, available_names):
+                add(expr)
+                for constant in source_constants:
+                    constant_expr = ast.Constant(value=constant)
+                    add(ast.BinOp(left=copy.deepcopy(expr), op=ast.Div(), right=copy.deepcopy(constant_expr)))
+                    add(ast.BinOp(left=copy.deepcopy(expr), op=ast.Mult(), right=copy.deepcopy(constant_expr)))
 
-    in_scope = set(_in_scope_names(inputs.source_program, slot.producer_node_id))
-    constants = _source_float_constants(inputs.source_program)
-    for scalar_name in _runtime_float_scalar_names(slot_snapshot, in_scope):
-        scalar_value = float(slot_snapshot.loop_vars[scalar_name])
-        scaled_expr = ast.BinOp(
-            left=ast.Name(id=slot.value_name, ctx=ast.Load()),
-            op=ast.Mult(),
-            right=ast.Name(id=scalar_name, ctx=ast.Load()),
+    add(ast.Name(id=input_name, ctx=ast.Load()))
+    return tuple(candidates)
+
+
+def _reassignment_values(stmt: ast.stmt, name: str) -> tuple[ast.expr, ...]:
+    if isinstance(stmt, ast.Assign) and any(name in _target_names(target) for target in stmt.targets):
+        return (stmt.value,)
+    if isinstance(stmt, ast.AnnAssign) and name in _target_names(stmt.target) and stmt.value is not None:
+        return (stmt.value,)
+    if isinstance(stmt, ast.AugAssign) and name in _target_names(stmt.target):
+        return (
+            ast.BinOp(
+                left=ast.Name(id=name, ctx=ast.Load()),
+                op=copy.deepcopy(stmt.op),
+                right=copy.deepcopy(stmt.value),
+            ),
         )
-        scaled_value = base_value * scalar_value
-        add(scaled_expr, scaled_value)
-        for constant in constants:
-            constant_expr = ast.Constant(value=constant)
-            add(
-                ast.BinOp(left=copy.deepcopy(scaled_expr), op=ast.Mult(), right=copy.deepcopy(constant_expr)),
-                scaled_value * constant,
-            )
-            add(
-                ast.BinOp(left=copy.deepcopy(scaled_expr), op=ast.Div(), right=copy.deepcopy(constant_expr)),
-                scaled_value / constant,
-            )
-    return candidates
+    return ()
 
 
-def _runtime_float_scalar_names(snapshot: ValueSnapshot, in_scope: set[str]) -> list[str]:
-    names: list[str] = []
-    for name, value in snapshot.loop_vars.items():
-        if name not in in_scope or name in names or isinstance(value, bool):
+def _available_input_subexpressions(
+    expr: ast.expr,
+    input_name: str,
+    available_names: set[str],
+) -> Iterable[ast.expr]:
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.expr) or isinstance(node, ast.Name):
             continue
-        if isinstance(value, float):
-            names.append(name)
-    return names
+        used = _used_names(node)
+        if input_name not in used:
+            continue
+        if not used <= available_names:
+            continue
+        yield node
 
 
 def _source_float_constants(source_program: SourceProgram) -> list[float]:
@@ -756,7 +776,7 @@ def _source_float_constants(source_program: SourceProgram) -> list[float]:
         if not isinstance(node, ast.Constant) or not isinstance(node.value, float):
             continue
         value = float(node.value)
-        if not np.isfinite(value) or value == 0.0 or value == 1.0:
+        if not math.isfinite(value) or value == 0.0 or value == 1.0:
             continue
         if abs(value) > 1000:
             continue
@@ -765,69 +785,6 @@ def _source_float_constants(source_program: SourceProgram) -> list[float]:
         seen.add(value)
         constants.append(value)
     return constants
-
-
-def _target_anchor_array(lowering: DeltaLowering) -> np.ndarray | None:
-    if not lowering.placeholder_inputs:
-        return None
-    return _as_float_array(lowering.placeholder_inputs[0])
-
-
-def _as_float_array(value: Any) -> np.ndarray | None:
-    if torch.is_tensor(value):
-        return value.detach().cpu().float().numpy()
-    if isinstance(value, np.ndarray):
-        return value.astype(np.float64, copy=False)
-    if isinstance(value, np.generic):
-        return np.asarray(value.item(), dtype=np.float64)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return np.asarray(value, dtype=np.float64)
-    return None
-
-
-def _best_tile_error(candidate: np.ndarray, target: np.ndarray) -> float:
-    candidate = np.asarray(candidate, dtype=np.float64)
-    target = np.asarray(target, dtype=np.float64)
-    if candidate.shape == target.shape:
-        return _array_error(candidate, target)
-    if candidate.ndim > target.ndim:
-        return float("inf")
-    if candidate.ndim == 0:
-        return _array_error(candidate, target)
-
-    best = float("inf")
-    for axes in combinations(range(target.ndim), candidate.ndim):
-        if any(target.shape[axis] < candidate.shape[index] for index, axis in enumerate(axes)):
-            continue
-        axis_positions = {axis: index for index, axis in enumerate(axes)}
-        ranges = []
-        for axis, size in enumerate(target.shape):
-            candidate_axis = axis_positions.get(axis)
-            if candidate_axis is None:
-                ranges.append(range(size))
-            else:
-                ranges.append(range(size - candidate.shape[candidate_axis] + 1))
-        for positions in product(*ranges):
-            slices: list[slice | int] = []
-            for axis, position in enumerate(positions):
-                candidate_axis = axis_positions.get(axis)
-                if candidate_axis is None:
-                    slices.append(position)
-                else:
-                    slices.append(slice(position, position + candidate.shape[candidate_axis]))
-            best = min(best, _array_error(candidate, target[tuple(slices)]))
-    return best
-
-
-def _array_error(actual: np.ndarray, expected: np.ndarray) -> float:
-    actual = np.asarray(actual, dtype=np.float64)
-    expected = np.asarray(expected, dtype=np.float64)
-    finite = np.isfinite(actual) & np.isfinite(expected)
-    if not np.any(finite):
-        return float("inf")
-    diff = np.max(np.abs(actual[finite] - expected[finite]))
-    scale = max(1e-12, float(np.max(np.abs(expected[finite]))))
-    return float(diff / scale)
 
 
 def _slot_rank_is_compatible(
@@ -1110,7 +1067,14 @@ def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) 
     if expr.op == "neg" and len(expr.args) == 1:
         return ast.UnaryOp(op=ast.USub(), operand=_delta_expr_to_ast(expr.args[0], bindings))
 
-    if expr.op in {"tanh", "sigmoid", "exp", "relu"} and len(expr.args) == 1:
+    if expr.op == "to_dtype" and len(expr.args) == 2:
+        return ast.Call(
+            func=ast.Attribute(value=_delta_expr_to_ast(expr.args[0], bindings), attr="to", ctx=ast.Load()),
+            args=[_delta_dtype_to_ast(expr.args[1])],
+            keywords=[],
+        )
+
+    if expr.op in {"tanh", "sigmoid", "exp", "erf", "relu"} and len(expr.args) == 1:
         return _unary_math_expr_to_ast(expr.op, _delta_expr_to_ast(expr.args[0], bindings))
 
     if expr.op in {"le", "lt", "ge", "gt", "eq"} and len(expr.args) == 2:
@@ -1397,6 +1361,23 @@ def _unary_math_expr_to_ast(op: str, operand: ast.expr) -> ast.expr:
     if op == "relu":
         return ast.Call(func=_parse_expr("tl.maximum"), args=[operand, ast.Constant(value=0.0)], keywords=[])
     return ast.Call(func=_parse_expr(f"tl.{op}"), args=[operand], keywords=[])
+
+
+def _delta_dtype_to_ast(value: object) -> ast.expr:
+    text = str(value)
+    mapping = {
+        "torch.float32": "tl.float32",
+        "torch.float16": "tl.float16",
+        "torch.bfloat16": "tl.bfloat16",
+        "torch.int8": "tl.int8",
+        "torch.int16": "tl.int16",
+        "torch.int32": "tl.int32",
+        "torch.int64": "tl.int64",
+    }
+    target = mapping.get(text)
+    if target is None:
+        raise UnsupportedSynthesisError(f"unsupported compiled delta dtype: {text}")
+    return _parse_expr(target)
 
 
 def _literal_expr(value: object) -> ast.expr:

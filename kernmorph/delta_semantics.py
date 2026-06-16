@@ -72,9 +72,11 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
     supported_arities = {
         "where": 3,
         "logical_not": 1,
+        "to_dtype": 2,
         "tanh": 1,
         "sigmoid": 1,
         "exp": 1,
+        "erf": 1,
         "relu": 1,
         "le": 2,
         "lt": 2,

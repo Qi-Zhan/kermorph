@@ -155,7 +155,93 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
                         tuple(target_nodes),
                     )
 
+    _append_output_tail_regions(overlay, target_only, regions, seen)
     return regions
+
+
+def _append_output_tail_regions(
+    overlay: OverlayGraph,
+    target_only: set[str],
+    regions: list[DeltaRegion],
+    seen: set[tuple[str, str, str, str, str]],
+) -> None:
+    """Find target-only epilogues that replace the value returned by source."""
+    reverse_matches = {target_name: source_name for source_name, target_name in overlay.matches.items()}
+    source_outputs = {
+        name
+        for name, node in overlay.source.nodes.items()
+        if node.target_name == "output"
+    }
+    if not source_outputs:
+        return
+
+    for target_consumer, node in overlay.target.nodes.items():
+        if node.target_name != "output":
+            continue
+        for edge in overlay.target.in_edges.get(target_consumer, ()):
+            if edge.src not in target_only:
+                continue
+            target_nodes = _collect_target_only_ancestors(overlay, edge.src, target_only)
+            external_anchors = _external_matched_predecessors(overlay, target_nodes, target_only, reverse_matches)
+            for target_anchor in external_anchors:
+                source_anchor = reverse_matches[target_anchor]
+                if not any(overlay.source.reaches(source_anchor, output) for output in source_outputs):
+                    continue
+                _append_region(
+                    regions,
+                    seen,
+                    "output",
+                    source_anchor,
+                    target_anchor,
+                    next(iter(source_outputs)),
+                    target_consumer,
+                    edge.src,
+                    "arg:0",
+                    node.target_name,
+                    tuple(
+                        node_name
+                        for node_name, target_node in sorted(overlay.target.nodes.items(), key=lambda item: item[1].topo_index)
+                        if node_name in target_nodes
+                    ),
+                )
+
+
+def _collect_target_only_ancestors(
+    overlay: OverlayGraph,
+    target_output: str,
+    target_only: set[str],
+) -> set[str]:
+    collected: set[str] = set()
+
+    def visit(node_name: str) -> None:
+        if node_name not in target_only or node_name in collected:
+            return
+        collected.add(node_name)
+        for predecessor in overlay.target.predecessors(node_name):
+            visit(predecessor)
+
+    visit(target_output)
+    return collected
+
+
+def _external_matched_predecessors(
+    overlay: OverlayGraph,
+    target_nodes: set[str],
+    target_only: set[str],
+    reverse_matches: dict[str, str],
+) -> list[str]:
+    anchors: set[str] = set()
+    for node_name in target_nodes:
+        for predecessor in overlay.target.predecessors(node_name):
+            if predecessor in target_only:
+                continue
+            if predecessor in reverse_matches:
+                anchors.add(predecessor)
+    return [
+        node_name
+        for node_name, node in sorted(overlay.target.nodes.items(), key=lambda item: item[1].topo_index)
+        if node_name in anchors
+    ]
 
 
 def _append_region(

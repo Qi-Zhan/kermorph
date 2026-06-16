@@ -3,6 +3,7 @@ import ast
 from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
+    KernelArgument,
     SourceCut,
     SourceValueHole,
     SourceValueSlot,
@@ -95,6 +96,88 @@ def run_kernmorph_source(x, params):
     assert "def generated_kernel" in rendered
     assert "y = y + float(params['offset'])" in rendered
     assert "return y" in rendered
+
+
+def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, out, n, BLOCK: tl.constexpr):
+    vals = tl.load(x + tl.arange(0, BLOCK))
+    tl.store(out + tl.arange(0, BLOCK), vals)
+
+
+def run_kernmorph_source(x, bias, params):
+    _kernel[(1,)](x, x, x.numel(), BLOCK=4)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_kernel",
+                    arg_name="bias",
+                    source_expr=ast.Name(id="bias", ctx=ast.Load()),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _kernel(x, out, n, bias, BLOCK: tl.constexpr):" in rendered
+    assert "_kernel[1,](x, x, x.numel(), bias, BLOCK=4)" in rendered
+
+
+def test_render_candidate_source_inserts_extra_kernel_argument_before_positional_constexpr(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, out, n: tl.constexpr, BLOCK: tl.constexpr):
+    vals = tl.load(x + tl.arange(0, BLOCK))
+    tl.store(out + tl.arange(0, BLOCK), vals)
+
+
+def run_kernmorph_source(x, bias, params):
+    _kernel[(1,)](x, x, x.numel(), BLOCK=4)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_kernel",
+                    arg_name="bias",
+                    source_expr=ast.Name(id="bias", ctx=ast.Load()),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _kernel(x, out, bias, n: tl.constexpr, BLOCK: tl.constexpr):" in rendered
+    assert "_kernel[1,](x, x, bias, x.numel(), BLOCK=4)" in rendered
 
 
 def test_render_candidate_artifact_uses_public_apply_entrypoint(tmp_path):

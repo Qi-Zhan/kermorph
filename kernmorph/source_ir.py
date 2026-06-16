@@ -197,17 +197,35 @@ class DeltaSplice:
 
 
 @dataclass(frozen=True)
+class KernelArgument:
+    """A wrapper-visible value that must be forwarded into a Triton kernel."""
+
+    kernel_name: str
+    arg_name: str
+    source_expr: py_ast.expr
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "kernel": self.kernel_name,
+            "arg": self.arg_name,
+            "source": _unparse_fragment_node(self.source_expr),
+        }
+
+
+@dataclass(frozen=True)
 class SynthesisPatch:
     """Semantic delta splices plus strategy metadata."""
 
     splices: tuple[DeltaSplice, ...]
     helper_functions: tuple[py_ast.FunctionDef | py_ast.AsyncFunctionDef, ...] = ()
+    kernel_arguments: tuple[KernelArgument, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         return {
             "splices": [splice.summary() for splice in self.splices],
             "helper_functions": [function.name for function in self.helper_functions],
+            "kernel_arguments": [argument.summary() for argument in self.kernel_arguments],
             "metadata": dict(self.metadata),
         }
 
@@ -556,6 +574,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
     def __init__(self, patch: SynthesisPatch, entrypoint_name: str, function_name: str | None) -> None:
         self.entrypoint_name = entrypoint_name
         self.function_name = function_name
+        self.kernel_arguments: dict[str, list[KernelArgument]] = {}
+        for argument in patch.kernel_arguments:
+            self.kernel_arguments.setdefault(argument.kernel_name, []).append(argument)
+        self.scope_stack: list[set[str]] = []
+        self.kernel_argument_insert_index: dict[str, int] = {}
         self.drop_node_ids = {
             node_id
             for splice in patch.splices
@@ -579,18 +602,54 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        scope_names = self._function_scope_names(node)
+        self._forward_kernel_signature_args(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
-        node.body = self._visit_stmt_list(node.body)
+        self.scope_stack.append(scope_names)
+        try:
+            node.body = self._visit_stmt_list(node.body)
+        finally:
+            self.scope_stack.pop()
         return node
 
     def visit_AsyncFunctionDef(self, node: py_ast.AsyncFunctionDef):
         if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        scope_names = self._function_scope_names(node)
+        self._forward_kernel_signature_args(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
-        node.body = self._visit_stmt_list(node.body)
+        self.scope_stack.append(scope_names)
+        try:
+            node.body = self._visit_stmt_list(node.body)
+        finally:
+            self.scope_stack.pop()
+        return node
+
+    def visit_Call(self, node: py_ast.Call):
+        node.func = self.visit(node.func)
+        node.args = [self.visit(arg) for arg in node.args]
+        node.keywords = [
+            py_ast.keyword(arg=keyword.arg, value=self.visit(keyword.value))
+            for keyword in node.keywords
+        ]
+        kernel_name = _launch_target_name(node.func)
+        if kernel_name is None or kernel_name not in self.kernel_arguments:
+            return node
+        existing = {_unparse_fragment_node(arg) for arg in node.args}
+        scope_names = self.scope_stack[-1] if self.scope_stack else set()
+        insert_at = min(self.kernel_argument_insert_index.get(kernel_name, len(node.args)), len(node.args))
+        for argument in self.kernel_arguments[kernel_name]:
+            if argument.arg_name not in scope_names:
+                continue
+            rendered = _unparse_fragment_node(argument.source_expr)
+            if rendered in existing:
+                continue
+            node.args.insert(insert_at, copy.deepcopy(argument.source_expr))
+            existing.add(rendered)
+            insert_at += 1
         return node
 
     def visit_For(self, node: py_ast.For):
@@ -629,6 +688,26 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             if node_id is not None and node_id not in self.drop_node_ids:
                 new_body.extend(self._instantiate_splices(self.splices_after.get(node_id, ()), stmt))
         return new_body
+
+    def _forward_kernel_signature_args(self, node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> None:
+        arguments = self.kernel_arguments.get(node.name)
+        if not arguments:
+            return
+        existing = {arg.arg for arg in node.args.args}
+        insert_at = _first_constexpr_arg_index(node.args.args)
+        self.kernel_argument_insert_index[node.name] = insert_at
+        for argument in arguments:
+            if argument.arg_name in existing:
+                continue
+            node.args.args.insert(insert_at, py_ast.arg(arg=argument.arg_name))
+            existing.add(argument.arg_name)
+            insert_at += 1
+
+    def _function_scope_names(self, node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> set[str]:
+        scope_names = set(_positional_arg_names(node))
+        scope_names.update(_assigned_names_in_statements(node.body))
+        scope_names.update(_loaded_names_in_nodes(list(node.body)))
+        return scope_names
 
     def _instantiate_splices(self, splices: list[DeltaSplice] | tuple[DeltaSplice, ...], anchor: py_ast.stmt):
         statements: list[py_ast.stmt] = []
@@ -934,6 +1013,19 @@ def _top_level_functions(module_ast: py_ast.Module) -> dict[str, py_ast.Function
         for node in module_ast.body
         if isinstance(node, (py_ast.FunctionDef, py_ast.AsyncFunctionDef))
     }
+
+
+def _first_constexpr_arg_index(args: list[py_ast.arg]) -> int:
+    for index, arg in enumerate(args):
+        if _annotation_name(arg.annotation) == "tl.constexpr":
+            return index
+    return len(args)
+
+
+def _annotation_name(node: py_ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    return _call_name(node)
 
 
 def _is_triton_jit_function(node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> bool:
