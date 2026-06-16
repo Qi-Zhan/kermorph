@@ -17,7 +17,11 @@ from benchmarks.lib.config import list_tasks, load_models, load_shape_config, re
 
 def _default_candidate(task: str, candidate_root: Path) -> tuple[str, Path]:
     path = candidate_root / task / "candidate.py"
-    return f"generated.kernmorph.{task}.candidate:generated_kernel", path
+    try:
+        module = ".".join(path.with_suffix("").resolve().relative_to(ROOT).parts)
+        return f"{module}:generated_kernel", path
+    except ValueError:
+        return f"{path}:generated_kernel", path
 
 
 def _write_record(record: dict, output_path: str | None) -> None:

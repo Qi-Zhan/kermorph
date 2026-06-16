@@ -34,7 +34,10 @@ from kernmorph.source_ir import (
     SourceValueHole,
     SourceValueSlot,
     SynthesisPatch,
+    NoPublicArtifactEntrypointError,
+    UnsupportedArtifactEntrypointError,
     get_source_node_id,
+    render_candidate_artifact_source,
     render_candidate_source,
 )
 from kernmorph.source_runtime import SourceRuntimeCaptureResult
@@ -78,11 +81,14 @@ class ProgramCandidate:
 
     name: str
     source: str
+    artifact_source: str | None = None
     # Strategy-specific evidence, e.g. region id, grammar rule, or patch text.
     metadata: dict[str, Any] | None = None
 
     def summary(self) -> dict:
         result: dict[str, Any] = {"name": self.name}
+        if self.artifact_source is not None:
+            result["artifact_source"] = True
         if self.metadata:
             result["metadata"] = self.metadata
         return result
@@ -160,9 +166,11 @@ class SourcePatchCandidateGenerator:
     def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
         for index, patch in enumerate(enumerate_synthesis_patches(inputs, function_name=function_name)):
             candidate_source = render_candidate_source(inputs.source_program, patch, function_name=function_name)
+            artifact_source = _render_artifact_source(inputs, patch, function_name=function_name)
             yield ProgramCandidate(
                 name=f"delta_splice_{index}",
                 source=candidate_source,
+                artifact_source=artifact_source,
                 metadata={"strategy": "delta_splice", "patch": patch.summary()},
             )
 
@@ -258,7 +266,7 @@ class ProgramSynthesisLoop:
             if verification.passed:
                 return CandidateSynthesis(
                     status="available",
-                    candidate_source=candidate.source,
+                    candidate_source=candidate.artifact_source or candidate.source,
                     verification=verification.summary(),
                     attempts=tuple(attempts),
                 )
@@ -314,6 +322,19 @@ def synthesize_patch(
     value-flow splice patch; returning None means no candidate is available yet.
     """
     return next(iter(enumerate_synthesis_patches(inputs, function_name=function_name)), None)
+
+
+def _render_artifact_source(inputs: SynthesisInputs, patch: SynthesisPatch, function_name: str) -> str:
+    try:
+        return render_candidate_artifact_source(
+            inputs.source_program,
+            patch,
+            function_name=function_name,
+        )
+    except NoPublicArtifactEntrypointError:
+        return render_candidate_source(inputs.source_program, patch, function_name=function_name)
+    except UnsupportedArtifactEntrypointError as exc:
+        raise UnsupportedSynthesisError(str(exc)) from exc
 
 
 def enumerate_synthesis_patches(

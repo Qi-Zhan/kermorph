@@ -3,6 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from benchmarks.lib.imports import load_callable
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -122,3 +124,18 @@ def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
     records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
     assert [record["seq_len"] for record in records] == [1024, 2048, 4096, 8192]
     assert {record["status"] for record in records} == {"missing"}
+
+
+def test_load_callable_accepts_candidate_file_path(tmp_path):
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text(
+        """
+def generated_kernel(x):
+    return x + 1
+""",
+        encoding="utf-8",
+    )
+
+    fn = load_callable(f"{candidate}:generated_kernel")
+
+    assert fn(2) == 3

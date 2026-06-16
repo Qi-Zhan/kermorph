@@ -8,6 +8,7 @@ from kernmorph.source_ir import (
     SourceValueSlot,
     SynthesisPatch,
     parse_source_program,
+    render_candidate_artifact_source,
     render_candidate_source,
 )
 
@@ -94,3 +95,80 @@ def run_kernmorph_source(x, params):
     assert "def generated_kernel" in rendered
     assert "y = y + float(params['offset'])" in rendered
     assert "return y" in rendered
+
+
+def test_render_candidate_artifact_uses_public_apply_entrypoint(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+
+
+@triton.jit
+def _attn_fwd(q, k, v, o, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    return
+
+
+class _attention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, sm_scale, warp_specialize=True):
+        def grid(META):
+            return (triton.cdiv(q.shape[2], META["BLOCK_M"]), q.shape[0] * q.shape[1], 1)
+        _attn_fwd[grid](
+            q,
+            k,
+            v,
+            q,
+            BLOCK_M=128,
+            BLOCK_N=64,
+            warp_specialize=warp_specialize,
+        )
+        return q
+
+
+attention = _attention.apply
+
+
+def run_kernmorph_source(q, k, v, params):
+    q = q.detach().contiguous()
+    k = k.detach().contiguous()
+    v = v.detach().contiguous()
+    if q.dtype != torch.float16:
+        q = q.to(torch.float16)
+        k = k.to(torch.float16)
+        v = v.to(torch.float16)
+    batch, heads, seq_len, head_dim = (int(dim) for dim in q.shape)
+    block_m = min(8, seq_len)
+    block_n = min(8, seq_len, head_dim)
+    sm_scale = 1.0 / (head_dim ** 0.5)
+    output = torch.empty_like(q)
+    grid = (triton.cdiv(seq_len, block_m), batch * heads, 1)
+    _attn_fwd[grid](
+        q,
+        k,
+        v,
+        output,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        warp_specialize=False,
+    )
+    return output
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_artifact_source(
+        program,
+        SynthesisPatch(splices=()),
+        function_name="generated_kernel",
+    )
+
+    assert "def run_kernmorph_source" not in rendered
+    assert "def generated_kernel(q, k, v, params):" in rendered
+    assert "output = torch.empty_like(q)" not in rendered
+    assert "BLOCK_M=block_m" not in rendered
+    assert "__kernmorph_result = attention(q, k, v, sm_scale, False)" in rendered
+    assert "__kernmorph_result = __kernmorph_result.to(__kernmorph_output_dtype)" in rendered
+    assert "k = k.repeat_interleave(__kernmorph_kv_repeats, dim=1)" in rendered

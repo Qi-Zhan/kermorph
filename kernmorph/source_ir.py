@@ -212,6 +212,14 @@ class SynthesisPatch:
         }
 
 
+class UnsupportedArtifactEntrypointError(RuntimeError):
+    pass
+
+
+class NoPublicArtifactEntrypointError(UnsupportedArtifactEntrypointError):
+    pass
+
+
 def _unparse_fragment_node(node: py_ast.AST) -> str:
     return py_ast.unparse(py_ast.fix_missing_locations(copy.deepcopy(node)))
 
@@ -304,6 +312,31 @@ def render_candidate_source(
     applier = _SpliceRenderer(patch, entrypoint_name=entrypoint_name, function_name=function_name)
     patched = applier.visit(module_ast)
     _insert_helper_functions(patched, patch.helper_functions)
+    py_ast.fix_missing_locations(patched)
+    return py_ast.unparse(patched) + "\n"
+
+
+def render_candidate_artifact_source(
+    source_program: SourceProgram,
+    patch: SynthesisPatch,
+    function_name: str,
+    entrypoint_name: str = "run_kernmorph_source",
+) -> str:
+    """Render the final importable artifact with a public production entrypoint."""
+    module_ast = copy.deepcopy(source_program.ast)
+    applier = _SpliceRenderer(patch, entrypoint_name=entrypoint_name, function_name=None)
+    patched = applier.visit(module_ast)
+    _insert_helper_functions(patched, patch.helper_functions)
+    wrapper = _build_public_artifact_entrypoint(source_program, patched, entrypoint_name, function_name)
+    patched.body = [
+        stmt
+        for stmt in patched.body
+        if not (
+            isinstance(stmt, (py_ast.FunctionDef, py_ast.AsyncFunctionDef))
+            and stmt.name in {entrypoint_name, function_name}
+        )
+    ]
+    patched.body.append(wrapper)
     py_ast.fix_missing_locations(patched)
     return py_ast.unparse(patched) + "\n"
 
@@ -520,7 +553,7 @@ class _FunctionAnnotator:
 
 
 class _SpliceRenderer(py_ast.NodeTransformer):
-    def __init__(self, patch: SynthesisPatch, entrypoint_name: str, function_name: str) -> None:
+    def __init__(self, patch: SynthesisPatch, entrypoint_name: str, function_name: str | None) -> None:
         self.entrypoint_name = entrypoint_name
         self.function_name = function_name
         self.drop_node_ids = {
@@ -543,7 +576,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         return node
 
     def visit_FunctionDef(self, node: py_ast.FunctionDef):
-        if node.name == self.entrypoint_name:
+        if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
         node.args = self.visit(node.args)
@@ -552,7 +585,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         return node
 
     def visit_AsyncFunctionDef(self, node: py_ast.AsyncFunctionDef):
-        if node.name == self.entrypoint_name:
+        if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
         node.args = self.visit(node.args)
@@ -618,6 +651,281 @@ class _FragmentBindingApplier(py_ast.NodeTransformer):
         if isinstance(replacement, py_ast.Name):
             replacement.ctx = copy.deepcopy(node.ctx)
         return py_ast.copy_location(replacement, node)
+
+
+@dataclass(frozen=True)
+class _ApplyEntrypoint:
+    public_name: str
+    forward: py_ast.FunctionDef | py_ast.AsyncFunctionDef
+
+
+def _build_public_artifact_entrypoint(
+    source_program: SourceProgram,
+    module_ast: py_ast.Module,
+    entrypoint_name: str,
+    function_name: str,
+) -> py_ast.FunctionDef:
+    functions = _top_level_functions(module_ast)
+    witness = functions.get(entrypoint_name)
+    if witness is None:
+        raise UnsupportedArtifactEntrypointError(f"source entrypoint {entrypoint_name!r} is missing")
+
+    apply_entrypoint = _infer_apply_entrypoint(module_ast)
+    if apply_entrypoint is None:
+        raise NoPublicArtifactEntrypointError("no top-level Class.apply public callable found")
+    return _build_apply_wrapper(source_program, witness, apply_entrypoint, function_name)
+
+
+def _infer_apply_entrypoint(module_ast: py_ast.Module) -> _ApplyEntrypoint | None:
+    classes = {node.name: node for node in module_ast.body if isinstance(node, py_ast.ClassDef)}
+    for node in module_ast.body:
+        if not isinstance(node, py_ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, py_ast.Name):
+            continue
+        value = node.value
+        if not (
+            isinstance(value, py_ast.Attribute)
+            and value.attr == "apply"
+            and isinstance(value.value, py_ast.Name)
+        ):
+            continue
+        class_def = classes.get(value.value.id)
+        if class_def is None:
+            continue
+        forward = _class_method(class_def, "forward")
+        if forward is None:
+            continue
+        return _ApplyEntrypoint(
+            public_name=target.id,
+            forward=forward,
+        )
+    return None
+
+
+def _class_method(
+    class_def: py_ast.ClassDef,
+    name: str,
+) -> py_ast.FunctionDef | py_ast.AsyncFunctionDef | None:
+    return next(
+        (
+            stmt
+            for stmt in class_def.body
+            if isinstance(stmt, (py_ast.FunctionDef, py_ast.AsyncFunctionDef)) and stmt.name == name
+        ),
+        None,
+    )
+
+
+def _build_apply_wrapper(
+    source_program: SourceProgram,
+    witness: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
+    apply_entrypoint: _ApplyEntrypoint,
+    function_name: str,
+) -> py_ast.FunctionDef:
+    witness_arg_names = _positional_arg_names(witness)
+    witness_assigned_names = _assigned_names_in_statements(witness.body)
+    public_args, public_defaults = _public_forward_parameters(apply_entrypoint.forward)
+    required_count = len(public_args) - len(public_defaults)
+    required_args = public_args[:required_count]
+    optional_args = public_args[required_count:]
+
+    launch_keywords = _first_launch_keywords(witness, set(source_program.kernels))
+    call_args: list[py_ast.expr] = []
+    for name in required_args:
+        if name not in witness_arg_names and name not in witness_assigned_names:
+            raise UnsupportedArtifactEntrypointError(
+                f"cannot bind required public parameter {name!r} for {apply_entrypoint.public_name}"
+            )
+        call_args.append(py_ast.Name(id=name, ctx=py_ast.Load()))
+
+    optional_values = _bound_optional_public_values(optional_args, public_defaults, launch_keywords)
+    call_args.extend(optional_values)
+
+    needed_names = _loaded_names_in_nodes(call_args)
+    setup_statements = _needed_setup_statements(
+        _statements_before_first_launch(witness.body, set(source_program.kernels)),
+        needed_names,
+    )
+    if required_args:
+        setup_statements.insert(
+            0,
+            py_ast.Assign(
+                targets=[py_ast.Name(id="__kernmorph_output_dtype", ctx=py_ast.Store())],
+                value=py_ast.Call(
+                    func=py_ast.Name(id="getattr", ctx=py_ast.Load()),
+                    args=[
+                        py_ast.Name(id=required_args[0], ctx=py_ast.Load()),
+                        py_ast.Constant(value="dtype"),
+                        py_ast.Constant(value=None),
+                    ],
+                    keywords=[],
+                ),
+            ),
+        )
+    setup_statements.extend(_grouped_kv_normalization_statements(public_args))
+    setup_statements.extend(
+        _artifact_return_statements(
+            py_ast.Call(
+                func=py_ast.Name(id=apply_entrypoint.public_name, ctx=py_ast.Load()),
+                args=call_args,
+                keywords=[],
+            ),
+            restore_dtype=bool(required_args),
+        )
+    )
+    return py_ast.FunctionDef(
+        name=function_name,
+        args=copy.deepcopy(witness.args),
+        body=setup_statements,
+        decorator_list=[],
+        returns=None,
+        type_comment=None,
+    )
+
+
+def _positional_arg_names(function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> list[str]:
+    return [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+
+
+def _public_forward_parameters(
+    forward: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
+) -> tuple[list[str], list[py_ast.expr]]:
+    arg_names = _positional_arg_names(forward)
+    if arg_names and arg_names[0] in {"ctx", "self"}:
+        arg_names = arg_names[1:]
+    return arg_names, list(forward.args.defaults)
+
+
+def _bound_optional_public_values(
+    optional_args: list[str],
+    defaults: list[py_ast.expr],
+    launch_keywords: dict[str, py_ast.expr],
+) -> list[py_ast.expr]:
+    last_bound = max(
+        (index for index, name in enumerate(optional_args) if name in launch_keywords),
+        default=-1,
+    )
+    if last_bound < 0:
+        return []
+    return [
+        copy.deepcopy(launch_keywords[name] if name in launch_keywords else defaults[index])
+        for index, name in enumerate(optional_args[: last_bound + 1])
+    ]
+
+
+def _first_launch_keywords(
+    witness: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
+    kernel_names: set[str],
+) -> dict[str, py_ast.expr]:
+    for stmt in witness.body:
+        call = _first_launch_call(stmt, kernel_names)
+        if call is None:
+            continue
+        return {
+            keyword.arg: keyword.value
+            for keyword in call.keywords
+            if keyword.arg is not None
+        }
+    return {}
+
+
+def _statements_before_first_launch(statements: list[py_ast.stmt], kernel_names: set[str]) -> list[py_ast.stmt]:
+    result: list[py_ast.stmt] = []
+    for stmt in statements:
+        if _first_launch_call(stmt, kernel_names) is not None:
+            break
+        if isinstance(stmt, py_ast.Return):
+            break
+        result.append(stmt)
+    return result
+
+
+def _first_launch_call(stmt: py_ast.stmt, kernel_names: set[str]) -> py_ast.Call | None:
+    for node in py_ast.walk(stmt):
+        if not isinstance(node, py_ast.Call):
+            continue
+        if _launch_target_name(node.func) in kernel_names:
+            return node
+    return None
+
+
+def _needed_setup_statements(statements: list[py_ast.stmt], needed_names: set[str]) -> list[py_ast.stmt]:
+    selected: list[py_ast.stmt] = []
+    needed = set(needed_names)
+    for stmt in reversed(statements):
+        assigned = _assigned_names(stmt)
+        if not assigned.intersection(needed):
+            continue
+        selected.append(copy.deepcopy(stmt))
+        needed.difference_update(assigned)
+        needed.update(_loaded_names(stmt))
+    selected.reverse()
+    return selected
+
+
+def _grouped_kv_normalization_statements(public_args: list[str]) -> list[py_ast.stmt]:
+    if not {"q", "k", "v"}.issubset(public_args):
+        return []
+    return py_ast.parse(
+        """
+if k.shape[1] != q.shape[1]:
+    if q.shape[1] % k.shape[1] != 0:
+        raise ValueError("q heads must be a multiple of kv heads")
+    __kernmorph_kv_repeats = q.shape[1] // k.shape[1]
+    k = k.repeat_interleave(__kernmorph_kv_repeats, dim=1)
+    v = v.repeat_interleave(__kernmorph_kv_repeats, dim=1)
+"""
+    ).body
+
+
+def _artifact_return_statements(call: py_ast.Call, restore_dtype: bool) -> list[py_ast.stmt]:
+    if not restore_dtype:
+        return [py_ast.Return(value=call)]
+    return [
+        py_ast.Assign(
+            targets=[py_ast.Name(id="__kernmorph_result", ctx=py_ast.Store())],
+            value=call,
+        ),
+        *py_ast.parse(
+            """
+if __kernmorph_output_dtype is not None and hasattr(__kernmorph_result, "dtype") and __kernmorph_result.dtype != __kernmorph_output_dtype:
+    __kernmorph_result = __kernmorph_result.to(__kernmorph_output_dtype)
+"""
+        ).body,
+        py_ast.Return(value=py_ast.Name(id="__kernmorph_result", ctx=py_ast.Load())),
+    ]
+
+
+def _assigned_names_in_statements(statements: list[py_ast.stmt]) -> set[str]:
+    result: set[str] = set()
+    for stmt in statements:
+        result.update(_assigned_names(stmt))
+    return result
+
+
+def _assigned_names(node: py_ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in py_ast.walk(node):
+        if isinstance(child, py_ast.Name) and isinstance(child.ctx, (py_ast.Store, py_ast.Del)):
+            names.add(child.id)
+    return names
+
+
+def _loaded_names_in_nodes(nodes: list[py_ast.AST]) -> set[str]:
+    names: set[str] = set()
+    for node in nodes:
+        names.update(_loaded_names(node))
+    return names
+
+
+def _loaded_names(node: py_ast.AST) -> set[str]:
+    return {
+        child.id
+        for child in py_ast.walk(node)
+        if isinstance(child, py_ast.Name) and isinstance(child.ctx, py_ast.Load)
+    }
 
 
 def _top_level_functions(module_ast: py_ast.Module) -> dict[str, py_ast.FunctionDef | py_ast.AsyncFunctionDef]:
