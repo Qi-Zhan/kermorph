@@ -490,11 +490,14 @@ def compare(actual, expected, dtype):
 def _causal_delta_lowering() -> DeltaLowering:
     return DeltaLowering(
         region=DeltaRegion(
+            kind="insertion",
             source_anchor="mul",
             target_anchor="mul",
             source_consumer="softmax",
             target_consumer="softmax",
             target_output="masked_fill",
+            target_consumer_role="arg:0",
+            target_consumer_op="aten::softmax",
             target_nodes=("le", "bitwise_not", "masked_fill"),
         ),
         subgraph=SimpleNamespace(placeholders=("mul",), output="masked_fill"),
@@ -506,11 +509,14 @@ def _causal_delta_lowering() -> DeltaLowering:
 def _add_one_delta_lowering() -> DeltaLowering:
     return DeltaLowering(
         region=DeltaRegion(
+            kind="insertion",
             source_anchor="anchor",
             target_anchor="anchor",
             source_consumer="consumer",
             target_consumer="consumer",
             target_output="add",
+            target_consumer_role="arg:0",
+            target_consumer_op="aten::add",
             target_nodes=("add",),
         ),
         subgraph=SimpleNamespace(placeholders=("anchor",), output="add"),

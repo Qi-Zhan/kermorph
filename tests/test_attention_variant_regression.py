@@ -15,6 +15,9 @@ ATTENTION_VARIANTS = (
     "global_sliding_window",
     "softcap",
     "relative_position",
+    "relu_attention",
+    "sigmoid_attention",
+    "combo",
 )
 
 

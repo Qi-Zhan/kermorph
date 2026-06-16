@@ -14,6 +14,8 @@ from kernmorph.inductor_bridge import InductorLoopBody
 class DeltaRegion:
     """A target-only subgraph inserted between matched source/target anchors."""
 
+    # Whether this is a pure target insertion or a replacement for a source-only path.
+    kind: str
     # Matched node before the insertion in the source graph.
     source_anchor: str
     # Corresponding matched node before the insertion in the target graph.
@@ -24,16 +26,23 @@ class DeltaRegion:
     target_consumer: str
     # Last target-only node whose value feeds the target consumer.
     target_output: str
+    # Role of target_output at target_consumer, e.g. arg:0.
+    target_consumer_role: str
+    # Normalized target operation at target_consumer, e.g. aten::matmul.
+    target_consumer_op: str
     # Topologically ordered target-only nodes that implement the delta.
     target_nodes: tuple[str, ...]
 
     def summary(self) -> dict:
         return {
+            "kind": self.kind,
             "source_anchor": self.source_anchor,
             "target_anchor": self.target_anchor,
             "source_consumer": self.source_consumer,
             "target_consumer": self.target_consumer,
             "target_output": self.target_output,
+            "target_consumer_role": self.target_consumer_role,
+            "target_consumer_op": self.target_consumer_op,
             "target_nodes": list(self.target_nodes),
         }
 
@@ -99,42 +108,50 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
             if overlay.target.has_edge(target_anchor, target_consumer, "arg:0"):
                 continue
 
-            outputs = [
-                predecessor
-                for predecessor in overlay.target.predecessors(target_consumer)
-                if predecessor in target_only and overlay.target.reaches(target_anchor, predecessor)
+            output_edges = [
+                edge
+                for edge in overlay.target.in_edges.get(target_consumer, ())
+                if edge.src in target_only and overlay.target.reaches(target_anchor, edge.src)
             ]
-            for target_output in outputs:
+            for edge in output_edges:
+                target_output = edge.src
                 target_nodes = _collect_target_region_nodes(overlay, target_anchor, target_output, target_only)
                 if target_nodes:
                     _append_region(
                         regions,
                         seen,
+                        "insertion",
                         source_anchor,
                         target_anchor,
                         source_consumer,
                         target_consumer,
                         target_output,
+                        edge.role,
+                        overlay.target.nodes[target_consumer].target_name,
                         tuple(target_nodes),
                     )
 
         for source_consumer, target_consumer in _replacement_join_candidates(overlay, source_anchor, source_only):
-            outputs = [
-                predecessor
-                for predecessor in overlay.target.predecessors(target_consumer)
-                if predecessor in target_only and overlay.target.reaches(target_anchor, predecessor)
+            output_edges = [
+                edge
+                for edge in overlay.target.in_edges.get(target_consumer, ())
+                if edge.src in target_only and overlay.target.reaches(target_anchor, edge.src)
             ]
-            for target_output in outputs:
+            for edge in output_edges:
+                target_output = edge.src
                 target_nodes = _collect_target_region_nodes(overlay, target_anchor, target_output, target_only)
                 if target_nodes:
                     _append_region(
                         regions,
                         seen,
+                        "replacement",
                         source_anchor,
                         target_anchor,
                         source_consumer,
                         target_consumer,
                         target_output,
+                        edge.role,
+                        overlay.target.nodes[target_consumer].target_name,
                         tuple(target_nodes),
                     )
 
@@ -144,11 +161,14 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
 def _append_region(
     regions: list[DeltaRegion],
     seen: set[tuple[str, str, str, str, str]],
+    kind: str,
     source_anchor: str,
     target_anchor: str,
     source_consumer: str,
     target_consumer: str,
     target_output: str,
+    target_consumer_role: str,
+    target_consumer_op: str,
     target_nodes: tuple[str, ...],
 ) -> None:
     key = (source_anchor, target_anchor, source_consumer, target_consumer, target_output)
@@ -157,11 +177,14 @@ def _append_region(
     seen.add(key)
     regions.append(
         DeltaRegion(
+            kind=kind,
             source_anchor=source_anchor,
             target_anchor=target_anchor,
             source_consumer=source_consumer,
             target_consumer=target_consumer,
             target_output=target_output,
+            target_consumer_role=target_consumer_role,
+            target_consumer_op=target_consumer_op,
             target_nodes=target_nodes,
         )
     )

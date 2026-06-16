@@ -8,12 +8,13 @@ import linecache
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 from typing import Protocol
 
+import numpy as np
 import torch
 
 from kernmorph.delta_region import DeltaLowering
@@ -136,6 +137,14 @@ class SynthesisConfig:
     """Controls the outer enumerate-and-check synthesis loop."""
 
     max_candidates: int = 64
+
+
+@dataclass(frozen=True)
+class _ReplacementSite:
+    input_slot: SourceValueSlot
+    output_name: str
+    consumer_node_id: SourceNodeId
+    dropped_node_ids: tuple[SourceNodeId, ...]
 
 
 class CandidateGenerator(Protocol):
@@ -323,6 +332,17 @@ def enumerate_synthesis_patches(
         except UnsupportedDeltaSemanticsError as exc:
             raise UnsupportedSynthesisError(str(exc)) from exc
         yielded = False
+        for splice in _enumerate_replacement_delta_splices(inputs, computation, lowering, helper_name):
+            yielded = True
+            yield SynthesisPatch(
+                splices=(splice,),
+                helper_functions=(helper_function,),
+                metadata={
+                    "strategy": "delta_helper_compiler",
+                    "delta_region": lowering.region.summary(),
+                    "delta_computation": computation.summary(),
+                },
+            )
         for splice in _enumerate_delta_splices(inputs, computation, lowering, helper_name):
             yielded = True
             yield SynthesisPatch(
@@ -360,6 +380,125 @@ def _enumerate_delta_splices(
         raise UnsupportedSynthesisError(
             "no source binding candidates for compiled delta; " + "; ".join(failures[:5])
         )
+
+
+def _enumerate_replacement_delta_splices(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+) -> Iterable[DeltaSplice]:
+    if lowering.region.kind != "replacement":
+        return
+    consumer_arg_index = _arg_index_from_role(lowering.region.target_consumer_role)
+    if consumer_arg_index is None:
+        return
+
+    for input_slot in _source_slot_candidates(inputs, computation, lowering):
+        try:
+            site = _replacement_site_for_slot(inputs.source_program, input_slot, lowering, consumer_arg_index)
+            if site is None:
+                continue
+            for load_bindings in _ranked_load_bindings_for_replacement(inputs, computation, lowering, input_slot):
+                for index_bindings in _index_binding_candidates(inputs, computation, lowering, input_slot):
+                    yield _build_replacement_delta_splice(
+                        computation,
+                        lowering,
+                        helper_name,
+                        site,
+                        {**load_bindings, **index_bindings},
+                    )
+        except UnsupportedSynthesisError:
+            continue
+
+
+def _build_replacement_delta_splice(
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+    site: _ReplacementSite,
+    bindings: dict[str, ast.expr],
+) -> DeltaSplice:
+    helper_args = [
+        ast.Name(id=placeholder, ctx=ast.Load())
+        for placeholder in _helper_parameter_names(computation)
+    ]
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Call(
+            func=ast.Name(id=helper_name, ctx=ast.Load()),
+            args=helper_args,
+            keywords=[],
+        ),
+    )
+    fragment = DeltaFragment(statements=(statement,), output_name=site.output_name)
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=SourceValueSlot(
+                producer_node_id=site.input_slot.producer_node_id,
+                consumer_node_id=site.consumer_node_id,
+                value_name=site.output_name,
+            ),
+            input_holes=tuple(_source_holes_for_bindings(site.input_slot, computation)),
+            dropped_node_ids=site.dropped_node_ids,
+        ),
+        fragment=fragment,
+        bindings={
+            "__slot_output": ast.Name(id=site.output_name, ctx=ast.Store()),
+            **bindings,
+        },
+        metadata={
+            "kind": "compiled_delta_replacement",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "target_consumer_role": lowering.region.target_consumer_role,
+            "helper": helper_name,
+        },
+    )
+
+
+def _replacement_site_for_slot(
+    source_program: SourceProgram,
+    input_slot: SourceValueSlot,
+    lowering: DeltaLowering,
+    consumer_arg_index: int,
+) -> _ReplacementSite | None:
+    block_info = _statement_block_for_node(source_program, input_slot.producer_node_id)
+    if block_info is None:
+        return None
+    block, producer_index = block_info
+    source_call_names = _source_call_names_for_target(lowering.region.target_consumer_op)
+    if not source_call_names:
+        return None
+
+    for consumer_index in range(producer_index + 1, len(block)):
+        call = _first_matching_call(block[consumer_index], source_call_names)
+        if call is None or consumer_arg_index >= len(call.args):
+            continue
+        output_name = _argument_value_name(call.args[consumer_arg_index])
+        if output_name is None:
+            continue
+        consumer_node_id = get_source_node_id(block[consumer_index])
+        if consumer_node_id is None:
+            continue
+        boundary_index = _output_continuation_index(block, producer_index, consumer_index, output_name)
+        dropped_node_ids = _replacement_dropped_nodes(
+            source_program,
+            block,
+            producer_index,
+            boundary_index,
+            output_name,
+            input_slot.value_name,
+            input_slot.producer_node_id,
+        )
+        if dropped_node_ids:
+            return _ReplacementSite(
+                input_slot=input_slot,
+                output_name=output_name,
+                consumer_node_id=consumer_node_id,
+                dropped_node_ids=dropped_node_ids,
+            )
+    return None
 
 
 def _build_delta_splice(
@@ -491,6 +630,183 @@ def _load_bindings_for_slot(computation: DeltaComputation, slot: SourceValueSlot
     return {
         _load_placeholder(load_buffers[0]): ast.Name(id=slot.value_name, ctx=ast.Load()),
     }
+
+
+def _ranked_load_bindings_for_replacement(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    slot: SourceValueSlot,
+) -> Iterable[dict[str, ast.expr]]:
+    load_buffers = sorted(_collect_load_buffers(computation.value))
+    if not load_buffers:
+        yield {}
+        return
+    if len(load_buffers) > 1:
+        raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
+
+    placeholder = _load_placeholder(load_buffers[0])
+    for expr in _ranked_source_value_exprs(inputs, lowering, slot):
+        yield {placeholder: expr}
+
+
+def _ranked_source_value_exprs(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    slot: SourceValueSlot,
+) -> list[ast.expr]:
+    slot_snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
+    if slot_snapshot is None:
+        return [ast.Name(id=slot.value_name, ctx=ast.Load())]
+
+    candidates = _source_value_expr_candidates(inputs, slot, slot_snapshot)
+    target = _target_anchor_array(lowering)
+    if target is None:
+        return [expr for expr, _value in candidates]
+
+    scored = [
+        (_best_tile_error(value, target), index, expr)
+        for index, (expr, value) in enumerate(candidates)
+    ]
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [expr for _score, _index, expr in scored]
+
+
+def _source_value_expr_candidates(
+    inputs: SynthesisInputs,
+    slot: SourceValueSlot,
+    slot_snapshot: ValueSnapshot,
+) -> list[tuple[ast.expr, np.ndarray]]:
+    base_value = _as_float_array(slot_snapshot.value)
+    if base_value is None:
+        return [(ast.Name(id=slot.value_name, ctx=ast.Load()), np.asarray(0.0))]
+
+    candidates: list[tuple[ast.expr, np.ndarray]] = []
+    seen: set[str] = set()
+
+    def add(expr: ast.expr, value: np.ndarray) -> None:
+        key = ast.unparse(ast.fix_missing_locations(copy.deepcopy(expr)))
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append((expr, value))
+
+    base_expr = ast.Name(id=slot.value_name, ctx=ast.Load())
+    add(base_expr, base_value)
+
+    in_scope = set(_in_scope_names(inputs.source_program, slot.producer_node_id))
+    constants = _source_float_constants(inputs.source_program)
+    for scalar_name in _runtime_float_scalar_names(slot_snapshot, in_scope):
+        scalar_value = float(slot_snapshot.loop_vars[scalar_name])
+        scaled_expr = ast.BinOp(
+            left=ast.Name(id=slot.value_name, ctx=ast.Load()),
+            op=ast.Mult(),
+            right=ast.Name(id=scalar_name, ctx=ast.Load()),
+        )
+        scaled_value = base_value * scalar_value
+        add(scaled_expr, scaled_value)
+        for constant in constants:
+            constant_expr = ast.Constant(value=constant)
+            add(
+                ast.BinOp(left=copy.deepcopy(scaled_expr), op=ast.Mult(), right=copy.deepcopy(constant_expr)),
+                scaled_value * constant,
+            )
+            add(
+                ast.BinOp(left=copy.deepcopy(scaled_expr), op=ast.Div(), right=copy.deepcopy(constant_expr)),
+                scaled_value / constant,
+            )
+    return candidates
+
+
+def _runtime_float_scalar_names(snapshot: ValueSnapshot, in_scope: set[str]) -> list[str]:
+    names: list[str] = []
+    for name, value in snapshot.loop_vars.items():
+        if name not in in_scope or name in names or isinstance(value, bool):
+            continue
+        if isinstance(value, float):
+            names.append(name)
+    return names
+
+
+def _source_float_constants(source_program: SourceProgram) -> list[float]:
+    constants: list[float] = []
+    seen: set[float] = set()
+    for node in ast.walk(source_program.ast):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, float):
+            continue
+        value = float(node.value)
+        if not np.isfinite(value) or value == 0.0 or value == 1.0:
+            continue
+        if abs(value) > 1000:
+            continue
+        if value in seen:
+            continue
+        seen.add(value)
+        constants.append(value)
+    return constants
+
+
+def _target_anchor_array(lowering: DeltaLowering) -> np.ndarray | None:
+    if not lowering.placeholder_inputs:
+        return None
+    return _as_float_array(lowering.placeholder_inputs[0])
+
+
+def _as_float_array(value: Any) -> np.ndarray | None:
+    if torch.is_tensor(value):
+        return value.detach().cpu().float().numpy()
+    if isinstance(value, np.ndarray):
+        return value.astype(np.float64, copy=False)
+    if isinstance(value, np.generic):
+        return np.asarray(value.item(), dtype=np.float64)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return np.asarray(value, dtype=np.float64)
+    return None
+
+
+def _best_tile_error(candidate: np.ndarray, target: np.ndarray) -> float:
+    candidate = np.asarray(candidate, dtype=np.float64)
+    target = np.asarray(target, dtype=np.float64)
+    if candidate.shape == target.shape:
+        return _array_error(candidate, target)
+    if candidate.ndim > target.ndim:
+        return float("inf")
+    if candidate.ndim == 0:
+        return _array_error(candidate, target)
+
+    best = float("inf")
+    for axes in combinations(range(target.ndim), candidate.ndim):
+        if any(target.shape[axis] < candidate.shape[index] for index, axis in enumerate(axes)):
+            continue
+        axis_positions = {axis: index for index, axis in enumerate(axes)}
+        ranges = []
+        for axis, size in enumerate(target.shape):
+            candidate_axis = axis_positions.get(axis)
+            if candidate_axis is None:
+                ranges.append(range(size))
+            else:
+                ranges.append(range(size - candidate.shape[candidate_axis] + 1))
+        for positions in product(*ranges):
+            slices: list[slice | int] = []
+            for axis, position in enumerate(positions):
+                candidate_axis = axis_positions.get(axis)
+                if candidate_axis is None:
+                    slices.append(position)
+                else:
+                    slices.append(slice(position, position + candidate.shape[candidate_axis]))
+            best = min(best, _array_error(candidate, target[tuple(slices)]))
+    return best
+
+
+def _array_error(actual: np.ndarray, expected: np.ndarray) -> float:
+    actual = np.asarray(actual, dtype=np.float64)
+    expected = np.asarray(expected, dtype=np.float64)
+    finite = np.isfinite(actual) & np.isfinite(expected)
+    if not np.any(finite):
+        return float("inf")
+    diff = np.max(np.abs(actual[finite] - expected[finite]))
+    scale = max(1e-12, float(np.max(np.abs(expected[finite]))))
+    return float(diff / scale)
 
 
 def _slot_rank_is_compatible(
@@ -827,6 +1143,160 @@ def _index_placeholder(symbol: str) -> str:
 
 def _identifier_suffix(value: str) -> str:
     return "".join(character if character.isalnum() else "_" for character in value)
+
+
+def _arg_index_from_role(role: str) -> int | None:
+    prefix = "arg:"
+    if not role.startswith(prefix):
+        return None
+    suffix = role[len(prefix):]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _source_call_names_for_target(target_consumer_op: str) -> set[str]:
+    if target_consumer_op in {"aten::matmul", "aten::mm", "aten::bmm"}:
+        return {"tl.dot"}
+    return set()
+
+
+def _statement_block_for_node(
+    source_program: SourceProgram,
+    node_id: SourceNodeId,
+) -> tuple[list[ast.stmt], int] | None:
+    for function in source_program.functions.values():
+        found = _statement_block_for_node_in_statements(function.node.body, node_id)
+        if found is not None:
+            return found
+    return None
+
+
+def _statement_block_for_node_in_statements(
+    statements: list[ast.stmt],
+    node_id: SourceNodeId,
+) -> tuple[list[ast.stmt], int] | None:
+    for index, stmt in enumerate(statements):
+        if get_source_node_id(stmt) == node_id:
+            return statements, index
+        for body in _nested_statement_lists(stmt):
+            found = _statement_block_for_node_in_statements(body, node_id)
+            if found is not None:
+                return found
+    return None
+
+
+def _first_matching_call(stmt: ast.stmt, call_names: set[str]) -> ast.Call | None:
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Call) and _ast_call_name(node.func) in call_names:
+            return node
+    return None
+
+
+def _ast_call_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        parent = _ast_call_name(node.value)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    return None
+
+
+def _argument_value_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def _output_continuation_index(
+    block: list[ast.stmt],
+    producer_index: int,
+    consumer_index: int,
+    output_name: str,
+) -> int:
+    for index in range(producer_index + 1, consumer_index):
+        stmt = block[index]
+        if output_name in _assigned_names(stmt) and output_name in _used_names(stmt):
+            return index
+    return consumer_index
+
+
+def _replacement_dropped_nodes(
+    source_program: SourceProgram,
+    block: list[ast.stmt],
+    producer_index: int,
+    boundary_index: int,
+    output_name: str,
+    input_name: str,
+    producer_node_id: SourceNodeId,
+) -> tuple[SourceNodeId, ...]:
+    prior_names = set(_in_scope_names(source_program, producer_node_id))
+    prior_names.add(input_name)
+    drop_indices = _backward_replacement_slice(block, producer_index, boundary_index, output_name, input_name)
+    removed_names = _new_names_from_dropped_statements(block, drop_indices, prior_names, {input_name, output_name})
+
+    for index in range(producer_index + 1, len(block)):
+        if index in drop_indices:
+            continue
+        if _used_names(block[index]) & removed_names:
+            node_id = get_source_node_id(block[index])
+            if node_id is None:
+                continue
+            drop_indices.add(index)
+            removed_names.update(
+                name
+                for name in _assigned_names(block[index])
+                if name not in prior_names and name not in {input_name, output_name}
+            )
+
+    return tuple(
+        node_id
+        for index, stmt in enumerate(block)
+        if index in drop_indices and (node_id := get_source_node_id(stmt)) is not None
+    )
+
+
+def _backward_replacement_slice(
+    block: list[ast.stmt],
+    producer_index: int,
+    boundary_index: int,
+    output_name: str,
+    input_name: str,
+) -> set[int]:
+    del input_name
+    needed = {output_name}
+    drop_indices: set[int] = set()
+    for index in reversed(range(producer_index + 1, boundary_index)):
+        stmt = block[index]
+        assigned = set(_assigned_names(stmt))
+        if not assigned & needed:
+            continue
+        if get_source_node_id(stmt) is None:
+            continue
+        drop_indices.add(index)
+        needed.difference_update(assigned)
+        needed.update(_used_names(stmt))
+    return drop_indices
+
+
+def _new_names_from_dropped_statements(
+    block: list[ast.stmt],
+    drop_indices: set[int],
+    prior_names: set[str],
+    preserved_names: set[str],
+) -> set[str]:
+    removed: set[str] = set()
+    for index in drop_indices:
+        for name in _assigned_names(block[index]):
+            if name not in prior_names and name not in preserved_names:
+                removed.add(name)
+    return removed
+
+
+def _used_names(node: ast.AST) -> set[str]:
+    return {
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+    }
 
 
 def _next_statement_after_node(source_program: SourceProgram, node_id: SourceNodeId) -> SourceNodeId | None:

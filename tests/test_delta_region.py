@@ -29,9 +29,12 @@ def test_find_replacement_region_across_source_only_subgraph():
 
     assert len(regions) == 1
     region = regions[0]
+    assert region.kind == "replacement"
     assert region.source_anchor == "mul"
     assert region.target_anchor == "mul"
     assert region.source_consumer == "matmul"
     assert region.target_consumer == "matmul"
     assert region.target_output == "div"
+    assert region.target_consumer_role == "arg:0"
+    assert region.target_consumer_op == "aten::matmul"
     assert region.target_nodes == ("sigmoid", "div")
