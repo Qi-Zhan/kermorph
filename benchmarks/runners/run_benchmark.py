@@ -40,6 +40,48 @@ def _time_cpu(fn, repeat: int) -> float:
     return float((end - start) * 1000.0 / repeat)
 
 
+def _time_callable(fn, repeat: int, device: str) -> float:
+    if device.startswith("cuda"):
+        return _time_cuda(fn, repeat)
+    return _time_cpu(fn, repeat)
+
+
+def _compile_reference(torch, reference, mode: str):
+    if mode == "default":
+        return torch.compile(reference)
+    return torch.compile(reference, mode=mode)
+
+
+def _benchmark_torch_compile_reference(torch, reference, inputs, device: str, warmup: int, repeat: int, mode: str) -> dict:
+    if not hasattr(torch, "compile"):
+        return {
+            "torch_compile_status": "unavailable",
+            "torch_compile_reason": "torch.compile is not available",
+        }
+
+    try:
+        compiled_reference = _compile_reference(torch, reference, mode)
+
+        def invoke_compiled_reference():
+            return compiled_reference(*inputs)
+
+        for _ in range(warmup):
+            unwrap_output(invoke_compiled_reference())
+        latency_ms = _time_callable(invoke_compiled_reference, repeat, device)
+    except Exception as exc:  # noqa: BLE001 - benchmark result should preserve main timing.
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        return {
+            "torch_compile_status": "error",
+            "torch_compile_reason": str(exc),
+        }
+
+    return {
+        "torch_compile_status": "ok",
+        "torch_compile_latency_ms": float(latency_ms),
+    }
+
+
 def run_one(args, task: str) -> dict:
     torch = require_torch()
 
@@ -63,13 +105,27 @@ def run_one(args, task: str) -> dict:
         for _ in range(args.warmup):
             unwrap_output(invoke_reference())
             unwrap_output(invoke_candidate())
-        if device.startswith("cuda"):
-            reference_latency_ms = _time_cuda(invoke_reference, args.repeat)
-            candidate_latency_ms = _time_cuda(invoke_candidate, args.repeat)
-        else:
-            reference_latency_ms = _time_cpu(invoke_reference, args.repeat)
-            candidate_latency_ms = _time_cpu(invoke_candidate, args.repeat)
+        reference_latency_ms = _time_callable(invoke_reference, args.repeat, device)
+        candidate_latency_ms = _time_callable(invoke_candidate, args.repeat, device)
+
+        torch_compile_result = (
+            _benchmark_torch_compile_reference(
+                torch,
+                reference,
+                inputs,
+                device,
+                args.warmup,
+                args.repeat,
+                args.torch_compile_mode,
+            )
+            if args.torch_compile
+            else {"torch_compile_status": "skipped"}
+        )
     speedup = reference_latency_ms / candidate_latency_ms if candidate_latency_ms > 0 else float("inf")
+    torch_compile_latency_ms = torch_compile_result.get("torch_compile_latency_ms")
+    if torch_compile_latency_ms is not None and torch_compile_latency_ms > 0:
+        torch_compile_result["torch_compile_speedup"] = float(reference_latency_ms / torch_compile_latency_ms)
+        torch_compile_result["candidate_vs_torch_compile_speedup"] = float(torch_compile_latency_ms / candidate_latency_ms)
 
     return {
         "task": task,
@@ -84,6 +140,7 @@ def run_one(args, task: str) -> dict:
         "candidate_latency_ms": float(candidate_latency_ms),
         "reference_latency_ms": float(reference_latency_ms),
         "speedup": float(speedup),
+        **torch_compile_result,
         **metrics.timing(candidate_latency_ms),
     }
 
@@ -100,6 +157,17 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--repeat", type=int, default=50)
+    parser.add_argument(
+        "--torch-compile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also benchmark torch.compile(reference). Enabled by default.",
+    )
+    parser.add_argument(
+        "--torch-compile-mode",
+        default="default",
+        help="torch.compile mode for the reference baseline; use 'default' for torch.compile(...).",
+    )
     parser.add_argument("--output", default=None, help="Optional JSONL output path")
     args = parser.parse_args()
 

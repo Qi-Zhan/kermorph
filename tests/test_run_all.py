@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from benchmarks.lib.imports import load_callable
+from benchmarks.runners.run_all import _markdown_table
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -139,3 +140,29 @@ def generated_kernel(x):
     fn = load_callable(f"{candidate}:generated_kernel")
 
     assert fn(2) == 3
+
+
+def test_markdown_table_includes_torch_compile_columns():
+    table = _markdown_table(
+        [
+            {
+                "status": "ok",
+                "task": "causal",
+                "model": "llama2_7b",
+                "seq_len": 128,
+                "dtype": "bf16",
+                "candidate_latency_ms": 1.0,
+                "reference_latency_ms": 4.0,
+                "torch_compile_latency_ms": 2.0,
+                "speedup": 4.0,
+                "torch_compile_speedup": 2.0,
+                "candidate_vs_torch_compile_speedup": 2.0,
+                "torch_compile_status": "ok",
+            }
+        ]
+    )
+
+    assert "torch_compile_ms" in table
+    assert "torch_compile_speedup" in table
+    assert "candidate_vs_compile" in table
+    assert "2" in table

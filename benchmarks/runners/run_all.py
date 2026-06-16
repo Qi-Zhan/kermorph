@@ -59,7 +59,11 @@ def _markdown_table(records: list[dict]) -> str:
         "dtype",
         "candidate_ms",
         "reference_ms",
+        "torch_compile_ms",
         "speedup",
+        "torch_compile_speedup",
+        "candidate_vs_compile",
+        "torch_compile_status",
         "reason",
     ]
     rows = [columns, ["---"] * len(columns)]
@@ -73,8 +77,12 @@ def _markdown_table(records: list[dict]) -> str:
                 str(record.get("dtype", "")),
                 _format_float(record.get("candidate_latency_ms")),
                 _format_float(record.get("reference_latency_ms")),
+                _format_float(record.get("torch_compile_latency_ms")),
                 _format_float(record.get("speedup")),
-                str(record.get("reason", "")),
+                _format_float(record.get("torch_compile_speedup")),
+                _format_float(record.get("candidate_vs_torch_compile_speedup")),
+                str(record.get("torch_compile_status", "")),
+                str(record.get("reason", "") or record.get("torch_compile_reason", "")),
             ]
         )
     widths = [max(len(row[index]) for row in rows) for index in range(len(columns))]
@@ -122,6 +130,17 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--warmup", type=int, default=10, help="Benchmark warmup iterations.")
     parser.add_argument("--repeat", type=int, default=50, help="Benchmark timed iterations.")
+    parser.add_argument(
+        "--torch-compile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also benchmark torch.compile(reference) in benchmark mode. Enabled by default.",
+    )
+    parser.add_argument(
+        "--torch-compile-mode",
+        default="default",
+        help="torch.compile mode for the reference baseline in benchmark mode.",
+    )
     parser.add_argument("--output", default=None, help="Optional JSONL output path")
     parser.add_argument("--table-output", default=None, help="Optional markdown table for benchmark results.")
     parser.add_argument("--continue-on-error", action="store_true")
@@ -181,6 +200,10 @@ def main() -> int:
                 cmd.extend(["--candidate", candidate])
                 if args.mode == "benchmark":
                     cmd.extend(["--warmup", str(args.warmup), "--repeat", str(args.repeat)])
+                    if not args.torch_compile:
+                        cmd.append("--no-torch-compile")
+                    if args.torch_compile_mode != "default":
+                        cmd.extend(["--torch-compile-mode", args.torch_compile_mode])
 
                 result = subprocess.run(cmd, cwd=ROOT, check=False, text=True, capture_output=True)
                 if result.stderr:
