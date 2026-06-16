@@ -43,16 +43,17 @@ def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=0, **kwargs):
         encoding="utf-8",
     )
 
-    evidence = collect_pipeline_evidence_for_task(tmp_path, compile_inductor=False)
+    evidence = collect_pipeline_evidence_for_task(tmp_path)
     synthesis_inputs = evidence.synthesis_inputs
     summary = evidence.summary()
 
-    assert "run_kernmorph_source" in synthesis_inputs.source_text
+    assert "run_kernmorph_source" in synthesis_inputs.source_program.functions
     assert summary["source"]["path"].endswith("source.py")
     assert "text" not in summary["source"]
+    assert "source_nodes" in summary["source"]
     assert evidence.target_fx_values.by_name(evidence.regions[0].target_output)
     assert synthesis_inputs.delta_lowerings
-    assert synthesis_inputs.delta_lowerings[0].status == "skipped"
+    assert synthesis_inputs.delta_lowerings[0].status in {"available", "unavailable"}
     assert synthesis_inputs.delta_lowerings[0].placeholder_inputs
     assert summary["target_graph_value_capture"]["status"] == "available"
     assert summary["delta_lowerings"][0]["placeholder_values"]

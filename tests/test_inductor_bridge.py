@@ -1,6 +1,6 @@
-import torch
 from unittest.mock import patch
 
+import torch
 from torch._inductor import config
 from torch._inductor.loop_body import LoopBody
 from torch._inductor.virtualized import V
@@ -25,7 +25,7 @@ def test_loop_body_object_capture():
         masked = V.ops.where(~keep, V.ops.constant(float("-inf"), torch.float32), value)
         return V.ops.store("buf0", 8 * p0 + p1, masked)
 
-    # Build the same object shape Inductor produces without parsing its debug text.
+    # Build the same object shape Inductor produces without parsing generated source.
     import sympy
 
     p0, p1 = sympy.symbols("p0 p1")

@@ -2,6 +2,7 @@ import ast
 import textwrap
 import inspect
 from typing import Tuple, List
+from pathlib import Path
 
 import math
 import numpy as np
@@ -18,6 +19,11 @@ from kernmorph.triton.values import (
     capture_value as _km_capture_value,
     clear_execution_context as _km_clear_execution_context,
     set_execution_context as _km_set_execution_context,
+)
+from kernmorph.source_ir import (
+    annotate_function_ast_nodes as _km_annotate_function_ast_nodes,
+    get_source_expr_id as _km_get_source_expr_id,
+    get_source_node_id as _km_get_source_node_id,
 )
 
 # Local copy of triton.runtime.interpreter (MIT). KernMorph owns this copy
@@ -315,6 +321,9 @@ class InterpreterBuilder:
 
     def get_double_ty(self):
         return tl.float64
+
+    def get_int1_ty(self):
+        return tl.int1
 
     def get_int8_ty(self):
         return tl.int8
@@ -763,6 +772,8 @@ class InterpreterBuilder:
 
     def get_all_ones_value(self, type):
         np_type = _get_np_dtype(type)
+        if np_type == np.dtype(bool):
+            return TensorHandle(np.full(1, True, dtype=np_type), type.scalar)
         if "int" in np_type.name:
             return TensorHandle(np.full(1, -1, dtype=np_type), type.scalar)
         else:
@@ -1282,6 +1293,9 @@ class ASTTransformer(ast.NodeTransformer):
         if len(node.targets) > 1:
             raise ValueError("Multiple assignments are not supported")
         capture_name = node.targets[0].id if isinstance(node.targets[0], ast.Name) else None
+        original_value = node.value
+        source_node_id = _km_get_source_node_id(node)
+        source_expr_id = _km_get_source_expr_id(original_value)
         line = self.def_file_lineno + node.lineno - 1
         # Modify the assignment x = value to interpreter_semantic.to_tensor(value, False)
         node.value = ast.Call(
@@ -1298,6 +1312,9 @@ class ASTTransformer(ast.NodeTransformer):
                     ast.keyword(arg="line", value=ast.Constant(value=line)),
                     ast.keyword(arg="fn_name", value=ast.Constant(value=self.fn_name)),
                     ast.keyword(arg="filename", value=ast.Constant(value=self.filename)),
+                    ast.keyword(arg="source_node_id", value=ast.Constant(value=source_node_id)),
+                    ast.keyword(arg="source_expr_id", value=ast.Constant(value=source_expr_id)),
+                    ast.keyword(arg="assigned_name", value=ast.Constant(value=capture_name)),
                 ],
             )
         )
@@ -1355,6 +1372,12 @@ class FunctionRewriter:
         # 1: def foo(...):
         # 2:  ...
         parsed_ast = ast.parse(src)
+        _km_annotate_function_ast_nodes(
+            parsed_ast,
+            self.fn.__name__,
+            function_kind="kernel",
+            path=Path(self.filename) if self.filename else None,
+        )
         ast_transformer = ASTTransformer(self.fn.__name__, self.filename, self.def_file_lineno)
         transformed_ast = ast_transformer.visit(parsed_ast)
         ast.fix_missing_locations(transformed_ast)

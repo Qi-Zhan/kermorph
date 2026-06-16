@@ -20,6 +20,21 @@ def _vector_add_kernel(x, y, out, n, BLOCK: tl.constexpr):
     tl.store(out + offsets, _double(x_vals) + y_vals, mask=mask)
 
 
+@triton.jit
+def _mask_helper(x, row_idx, col_idx):
+    return tl.where(~(col_idx > row_idx), x, -float("inf"))
+
+
+@triton.jit
+def _where_helper_kernel(out, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    row_idx = offsets[:, None]
+    col_idx = offsets[None, :]
+    values = tl.zeros([BLOCK, BLOCK], dtype=tl.float32) + 1.0
+    masked = _mask_helper(values, row_idx, col_idx)
+    tl.store(out + row_idx * BLOCK + col_idx, masked)
+
+
 def test_unwrap_python_kernel_returns_raw_function():
     raw_fn = unwrap_python_kernel(_vector_add_kernel)
 
@@ -36,3 +51,15 @@ def test_interpret_kernel_runs_with_numpy_handles_and_jit_helper():
     interpret_kernel(_vector_add_kernel, (triton.cdiv(n, block),), x, y, out, n, BLOCK=block)
 
     torch.testing.assert_close(out, x * 2 + y)
+
+
+def test_interpret_kernel_runs_jit_helper_with_bool_where_mask():
+    block = 4
+    out = torch.empty((block, block), dtype=torch.float32)
+
+    interpret_kernel(_where_helper_kernel, (1,), out, BLOCK=block)
+
+    expected = torch.full((block, block), float("-inf"))
+    expected = torch.tril(torch.ones_like(expected))
+    expected[expected == 0] = float("-inf")
+    torch.testing.assert_close(out, expected)

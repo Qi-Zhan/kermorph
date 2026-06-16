@@ -20,6 +20,9 @@ class ExecutionContext:
 class ValueSnapshot:
     """Copied value assigned inside an interpreted Triton function."""
 
+    source_node_id: str | None
+    source_expr_id: str | None
+    assigned_name: str | None
     fn_name: str | None
     filename: str | None
     line: int | None
@@ -98,6 +101,9 @@ def capture_value(
     line: int | None = None,
     fn_name: str | None = None,
     filename: str | None = None,
+    source_node_id: str | None = None,
+    source_expr_id: str | None = None,
+    assigned_name: str | None = None,
 ) -> None:
     """Copy one interpreter assignment into the active capture, if any."""
     capture = current_capture()
@@ -110,6 +116,9 @@ def capture_value(
 
     context = _EXECUTION_CONTEXT.get()
     snapshot = ValueSnapshot(
+        source_node_id=source_node_id,
+        source_expr_id=source_expr_id,
+        assigned_name=assigned_name or name,
         fn_name=fn_name,
         filename=filename,
         line=line,

@@ -37,6 +37,10 @@ def run_kernmorph_source(x, params):
     )
 
     assert result.capture.by_name("z_vals")
+    z_vals = result.capture.by_name("z_vals")[0]
+    assert z_vals.source_node_id is not None
+    assert z_vals.source_expr_id is not None
+    assert z_vals.source_node_id in result.source_program.source_map
 
 
 def test_source_runtime_raises_for_missing_entrypoint(tmp_path):

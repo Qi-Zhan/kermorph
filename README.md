@@ -136,13 +136,16 @@ placeholder or an optional extra.
 The current implementation records this boundary in the returned pipeline
 summary. During generation it exports `source_reference.py` and `reference.py`,
 captures source-reference FX values, captures source Triton runtime values, and
-reports a value-based correspondence summary when available. Source runtime
-capture is task-local: each `source.py` exposes
+reports source-node correspondence when available. Delta lowering asks PyTorch
+Inductor for object-level LoopBody semantics for target-only FX regions; it does
+not preserve generated Triton source as synthesis input. Source runtime capture
+is task-local: each `source.py` exposes
 `run_kernmorph_source(*task_inputs)`, and KernMorph interprets whatever Triton
 kernel that entry point launches. Candidate synthesis already has a
 generate-and-check loop; the concrete mutation policy is the
-`synthesize_candidate_source(SynthesisInputs, ...)` hook. A successful generate
-prints the candidate path:
+`synthesize_patch(SynthesisInputs, ...)` hook, which returns value-flow delta
+splices that are rendered through the parsed `SourceProgram`. A
+successful generate prints the candidate path:
 
 ```bash
 uv run python -m kernmorph.cli --task causal --output-dir generated/kernmorph

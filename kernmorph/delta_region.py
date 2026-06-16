@@ -58,7 +58,7 @@ class DeltaLowering:
     subgraph: DeltaSubgraph
     # Concrete tensor inputs for subgraph placeholders, derived from target FX values.
     placeholder_inputs: tuple[torch.Tensor, ...] = ()
-    # Inductor object-level loop body when CUDA lowering succeeds.
+    # Object-level LoopBody when Inductor lowering succeeds.
     loop_body: InductorLoopBody | None = None
     status: str = "unavailable"
     reason: str | None = None

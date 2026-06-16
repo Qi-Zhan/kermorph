@@ -156,17 +156,22 @@ The implemented stages are:
 infer_graph_delta              FX overlay diff between source_reference.py and reference.py
 capture_graph_values           copied FX node values from source_reference.py
 capture_target_graph_values    copied FX node values from reference.py, used for delta lowering inputs
-capture_source_triton_values   copied Triton assignment values from source.py's run_kernmorph_source
-infer_execution_correspondence value-based candidate matches between FX and Triton values
-collect_delta_lowerings        target-only FX regions lowered through Inductor when CUDA is available
-synthesize_candidate_source    hook for generating complete candidate source from SynthesisInputs
+capture_source_triton_values   copied Triton assignment values from source.py's run_kernmorph_source, tagged by source node id
+infer_execution_correspondence value-based candidate matches resolved to source node identities
+collect_delta_lowerings        target-only FX regions lowered to Inductor LoopBody when available
+synthesize_patch               hook for generating source value-flow delta splices
 verify_candidate               single witness-input check against reference.py
 ```
 
 The full graph overlay and FX value captures live in `PipelineEvidence` for
 debugging, summaries, and visualization. Patch synthesis receives only
-`SynthesisInputs`: the witness input, original `source.py` implementation,
-source Triton runtime capture, execution correspondence, and delta lowerings.
+`SynthesisInputs`: the witness input, parsed `SourceProgram`, source Triton
+runtime capture, execution correspondence, and delta lowerings. The patch
+describes value-flow cuts and semantic splices; renderer lowering turns it into
+AST changes only at the candidate boundary.
+Delta lowering does not carry generated Triton source. The synthesis boundary is
+source value-flow splices plus target-side LoopBody/semantic evidence, not
+standalone codegen artifacts.
 
 Large runtime values stay in memory and are not written to disk. The CLI prints
 only summaries such as names, shapes, dtypes, counts, and candidate
@@ -255,7 +260,9 @@ qk_tiles = capture.by_name("qk")
 source_capture = interpret_callable_with_values(run_kernmorph_source, *task_inputs)
 ```
 
-Each captured value is a copy of the runtime value, tagged with the function
-name, source line, `program_id`, grid, scalar loop locals such as `start_n`,
-shape, and dtype. This is still only runtime evidence; FX correspondence and
-patch localization are separate later stages.
+Each captured value is a copy of the runtime value, tagged with the source node
+id, source expression id, assigned name, function name, `program_id`, grid,
+scalar loop locals such as `start_n`, shape, and dtype. Source line and column
+metadata are retained for display, not as patch identity. This is still only
+runtime evidence; FX correspondence and patch localization are separate later
+stages.

@@ -78,7 +78,7 @@ def test_cli_writes_json_output_on_success(tmp_path, capsys, monkeypatch):
     assert record["pipeline"]["synthesis"]["status"] == "available"
 
 
-def test_cli_reports_missing_synthesis_result(tmp_path, capsys):
+def test_cli_generates_causal_candidate(tmp_path, capsys):
     args = build_parser().parse_args(
         [
             "--task",
@@ -88,8 +88,12 @@ def test_cli_reports_missing_synthesis_result(tmp_path, capsys):
         ]
     )
 
-    assert generate(args) == 1
+    assert generate(args) == 0
 
     captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "synthesis did not produce a candidate" in captured.err
+    assert captured.out.startswith("output ")
+    assert captured.err == ""
+    candidate_path = tmp_path / "generated" / "causal" / "candidate.py"
+    candidate = candidate_path.read_text(encoding="utf-8")
+    assert "def generated_kernel" in candidate
+    assert "_kernmorph_delta_0(qk, offs_m[:, None], start_n + offs_n[None, :])" in candidate

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import os
 import operator
+import os
 import tempfile
 from dataclasses import dataclass
 from typing import Any
@@ -40,7 +40,7 @@ class InductorLoopBody:
     # Buffer written by the captured store; usually the delta subgraph output.
     store_buffer: str
     store_index: Any
-    # Triton-like scalar/tensor expression that will become the patch grammar.
+    # Scalar/tensor expression that will become the patch grammar.
     store_value: Any
     kernel_name: str | None = None
 
@@ -61,11 +61,11 @@ def compile_fx_with_inductor_loop_body(
 ) -> InductorLoopBody:
     """Compile a delta graph and capture Inductor's object-level LoopBody.
 
-    This intentionally does not parse Inductor debug text. It intercepts
+    This intentionally does not parse generated source. It intercepts
     SchedulerNode construction and walks the captured LoopBody FX graph.
     """
     if not torch.cuda.is_available():
-        raise InductorBridgeError("CUDA is required for Inductor Triton codegen")
+        raise InductorBridgeError("CUDA is required for Inductor LoopBody lowering")
 
     captured_nodes: list[Any] = []
     original_init = inductor_scheduler.SchedulerNode.__init__

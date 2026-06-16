@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import importlib.util
+import linecache
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -14,8 +17,32 @@ from typing import Protocol
 import torch
 
 from kernmorph.delta_region import DeltaLowering
+from kernmorph.delta_semantics import (
+    DeltaComputation,
+    DeltaExpr,
+    UnsupportedDeltaSemanticsError,
+    compile_loop_body_delta,
+)
 from kernmorph.correspondence import ExecutionCorrespondence
+from kernmorph.source_ir import (
+    DeltaFragment,
+    DeltaSplice,
+    SourceCut,
+    SourceNodeId,
+    SourceProgram,
+    SourceValueHole,
+    SourceValueSlot,
+    SynthesisPatch,
+    get_source_node_id,
+    render_candidate_source,
+)
 from kernmorph.source_runtime import SourceRuntimeCaptureResult
+from kernmorph.triton import interpret_callable
+from kernmorph.triton.values import ValueSnapshot
+
+
+class UnsupportedSynthesisError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -23,8 +50,7 @@ class SynthesisInputs:
     """Inputs consumed by patch synthesis."""
 
     task_dir: Path
-    source_path: Path
-    source_text: str
+    source_program: SourceProgram
     example_inputs: tuple[Any, ...]
     # Runtime witness from source.py's interpreted Triton program.
     source_runtime: SourceRuntimeCaptureResult
@@ -34,21 +60,15 @@ class SynthesisInputs:
 
     def summary(self) -> dict:
         return {
-            "source": summarize_source(self.source_path, self.source_text),
+            "source": summarize_source(self.source_program),
             "source_triton_value_capture": self.source_runtime.summary(),
             "execution_correspondence": self.correspondence.summary(),
             "delta_lowerings": [lowering.summary() for lowering in self.delta_lowerings],
         }
 
 
-def summarize_source(path: Path, text: str) -> dict:
-    encoded = text.encode("utf-8")
-    return {
-        "path": str(path),
-        "lines": len(text.splitlines()),
-        "bytes": len(encoded),
-        "sha1": hashlib.sha1(encoded).hexdigest(),
-    }
+def summarize_source(source_program: SourceProgram) -> dict:
+    return source_program.summary()
 
 
 @dataclass(frozen=True)
@@ -126,21 +146,23 @@ class CandidateGenerator(Protocol):
 
 
 class SourcePatchCandidateGenerator:
-    """Default synthesis strategy: turn collected evidence into candidate code."""
+    """Default synthesis strategy: turn collected evidence into value-flow splices."""
 
     def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
-        candidate_source = synthesize_candidate_source(inputs, function_name=function_name)
-        if candidate_source is None:
-            return
-        yield ProgramCandidate(
-            name="source_patch",
-            source=candidate_source,
-            metadata={"strategy": "source_patch"},
-        )
+        for index, patch in enumerate(enumerate_synthesis_patches(inputs, function_name=function_name)):
+            candidate_source = render_candidate_source(inputs.source_program, patch, function_name=function_name)
+            yield ProgramCandidate(
+                name=f"delta_splice_{index}",
+                source=candidate_source,
+                metadata={"strategy": "delta_splice", "patch": patch.summary()},
+            )
 
 
 class CandidateVerifier:
     """Runs generated candidates against the task reference on the witness input."""
+
+    def __init__(self) -> None:
+        self._source_dtype_cache: dict[Path, str] = {}
 
     def verify(
         self,
@@ -157,7 +179,7 @@ class CandidateVerifier:
 
         label = "witness"
         try:
-            result = self._verify_case(candidate_fn, reference_fn, metrics, inputs.example_inputs, label)
+            result = self._verify_case(candidate_fn, reference_fn, metrics, inputs, label)
         except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
             result = VerificationCaseResult(status="error", label=label, reason=str(exc))
 
@@ -165,15 +187,33 @@ class CandidateVerifier:
         passed = result.passed
         return CandidateVerification(status="passed" if passed else "failed", cases=tuple(cases))
 
-    def _verify_case(self, candidate_fn, reference_fn, metrics, task_inputs: tuple[Any, ...], label: str):
+    def _verify_case(self, candidate_fn, reference_fn, metrics, inputs: SynthesisInputs, label: str):
+        task_inputs = inputs.example_inputs
         reference_inputs = _clone_task_inputs(task_inputs)
         candidate_inputs = _clone_task_inputs(task_inputs)
         with torch.no_grad():
             expected = reference_fn(*reference_inputs)
-            actual = candidate_fn(*candidate_inputs)
-        comparison = metrics.compare(actual, expected, _example_dtype_label(task_inputs))
+            actual = interpret_callable(candidate_fn, *candidate_inputs)
+        dtype_label = self._source_dtype_label(inputs, task_inputs)
+        actual_for_compare, expected_for_compare = _align_outputs_for_compare(actual, expected, dtype_label)
+        comparison = metrics.compare(actual_for_compare, expected_for_compare, dtype_label)
         status = "passed" if bool(comparison.get("passed")) else "failed"
         return VerificationCaseResult(label=label, status=status, comparison=comparison)
+
+    def _source_dtype_label(self, inputs: SynthesisInputs, task_inputs: tuple[Any, ...]) -> str:
+        task_dir = inputs.task_dir.resolve()
+        cached = self._source_dtype_cache.get(task_dir)
+        if cached is not None:
+            return cached
+
+        source_fn = _load_callable_from_file(task_dir / "source.py", "run_kernmorph_source")
+        source_inputs = _clone_task_inputs(task_inputs)
+        with torch.no_grad():
+            source_output = interpret_callable(source_fn, *source_inputs)
+        dtype = _first_tensor_dtype(source_output)
+        label = _torch_dtype_label(dtype) if dtype in {torch.float16, torch.bfloat16, torch.float32} else _example_dtype_label(task_inputs)
+        self._source_dtype_cache[task_dir] = label
+        return label
 
 
 class ProgramSynthesisLoop:
@@ -252,28 +292,635 @@ def synthesize_candidate_for_task(
     return loop.run(synthesis_inputs, function_name)
 
 
-def synthesize_candidate_source(
+def synthesize_patch(
     inputs: SynthesisInputs,
     function_name: str,
-) -> str | None:
-    """Synthesize a complete candidate module from collected evidence.
+) -> SynthesisPatch | None:
+    """Synthesize semantic delta splices from collected evidence.
 
     This is the concrete synthesis hook. `inputs` contains the single witness
-    input, original source.py text, source Triton runtime values, execution
+    input, parsed source.py, source Triton runtime values, execution
     correspondence, and lowered delta programs. Graph overlays and FX debug
-    captures stay outside this boundary. A real strategy should return Python source defining
-    `function_name`; returning None means no candidate is available yet.
+    captures stay outside this boundary. A real strategy should return a
+    value-flow splice patch; returning None means no candidate is available yet.
     """
+    return next(iter(enumerate_synthesis_patches(inputs, function_name=function_name)), None)
+
+
+def enumerate_synthesis_patches(
+    inputs: SynthesisInputs,
+    function_name: str,
+) -> Iterable[SynthesisPatch]:
+    """Enumerate source value-flow splice candidates from compiled delta programs."""
+    del function_name
+    for lowering_index, lowering in enumerate(inputs.delta_lowerings):
+        if lowering.loop_body is None:
+            continue
+        try:
+            computation = compile_loop_body_delta(lowering.loop_body)
+            helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
+            helper_function = _compile_delta_helper_function(helper_name, computation)
+        except UnsupportedDeltaSemanticsError as exc:
+            raise UnsupportedSynthesisError(str(exc)) from exc
+        yielded = False
+        for splice in _enumerate_delta_splices(inputs, computation, lowering, helper_name):
+            yielded = True
+            yield SynthesisPatch(
+                splices=(splice,),
+                helper_functions=(helper_function,),
+                metadata={
+                    "strategy": "delta_helper_compiler",
+                    "delta_region": lowering.region.summary(),
+                    "delta_computation": computation.summary(),
+                },
+            )
+        if not yielded:
+            raise UnsupportedSynthesisError("no source binding candidates for compiled delta")
+
+
+def _enumerate_delta_splices(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+) -> Iterable[DeltaSplice]:
+    failures: list[str] = []
+    yielded = False
+    for slot in _source_slot_candidates(inputs, computation, lowering):
+        try:
+            load_bindings = _load_bindings_for_slot(computation, slot)
+            for index_bindings in _index_binding_candidates(inputs, computation, lowering, slot):
+                bindings = {**load_bindings, **index_bindings}
+                yielded = True
+                yield _build_delta_splice(computation, lowering, helper_name, slot, bindings)
+        except UnsupportedSynthesisError as exc:
+            failures.append(f"{slot.value_name}@{slot.producer_node_id}: {exc}")
+            continue
+    if not yielded and failures:
+        raise UnsupportedSynthesisError(
+            "no source binding candidates for compiled delta; " + "; ".join(failures[:5])
+        )
+
+
+def _build_delta_splice(
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+    slot: SourceValueSlot,
+    bindings: dict[str, ast.expr],
+) -> DeltaSplice:
+    helper_args = [
+        ast.Name(id=placeholder, ctx=ast.Load())
+        for placeholder in _helper_parameter_names(computation)
+    ]
+
+    value_name = slot.value_name
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Call(
+            func=ast.Name(id=helper_name, ctx=ast.Load()),
+            args=helper_args,
+            keywords=[],
+        ),
+    )
+    fragment = DeltaFragment(statements=(statement,), output_name=value_name)
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=slot,
+            input_holes=tuple(_source_holes_for_bindings(slot, computation)),
+        ),
+        fragment=fragment,
+        bindings={
+            "__slot_output": ast.Name(id=value_name, ctx=ast.Store()),
+            **bindings,
+        },
+        metadata={
+            "kind": "compiled_delta_expression",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "helper": helper_name,
+        },
+    )
+
+
+def _compile_delta_helper_function(helper_name: str, computation: DeltaComputation) -> ast.FunctionDef:
+    parameter_names = _helper_parameter_names(computation)
+    bindings = {name: ast.Name(id=name, ctx=ast.Load()) for name in parameter_names}
+    return ast.FunctionDef(
+        name=helper_name,
+        args=ast.arguments(
+            posonlyargs=[],
+            args=[ast.arg(arg=name) for name in parameter_names],
+            vararg=None,
+            kwonlyargs=[],
+            kw_defaults=[],
+            kwarg=None,
+            defaults=[],
+        ),
+        body=[ast.Return(value=_delta_expr_to_ast(computation.value, bindings))],
+        decorator_list=[_parse_expr("triton.jit")],
+        returns=None,
+        type_comment=None,
+    )
+
+
+def _helper_parameter_names(computation: DeltaComputation) -> list[str]:
+    return [
+        *(_load_placeholder(buffer) for buffer in sorted(_collect_load_buffers(computation.value))),
+        *(_index_placeholder(symbol) for symbol in sorted(_collect_index_symbols(computation.value))),
+    ]
+
+
+def _source_slot_candidates(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+) -> Iterable[SourceValueSlot]:
+    seen: set[SourceNodeId] = set()
+    correspondence_slot = _source_slot_from_correspondence(inputs, lowering)
+    if correspondence_slot is not None:
+        seen.add(correspondence_slot.producer_node_id)
+        yield correspondence_slot
+
+    for snapshot in inputs.source_runtime.capture.snapshots:
+        if snapshot.source_node_id is None or snapshot.source_node_id in seen:
+            continue
+        if not _slot_rank_is_compatible(snapshot, computation, lowering):
+            continue
+        source_info = inputs.source_program.source_map.get(snapshot.source_node_id)
+        if source_info is None or source_info.kind != "assignment":
+            continue
+        value_name = snapshot.assigned_name or source_info.name
+        if value_name is None:
+            continue
+        seen.add(snapshot.source_node_id)
+        yield SourceValueSlot(
+            producer_node_id=snapshot.source_node_id,
+            consumer_node_id=_next_statement_after_node(inputs.source_program, snapshot.source_node_id),
+            value_name=str(value_name),
+        )
+
+
+def _source_slot_from_correspondence(inputs: SynthesisInputs, lowering: DeltaLowering) -> SourceValueSlot | None:
+    match = next(
+        (candidate for candidate in inputs.correspondence.matches if candidate.fx_node_id == lowering.region.source_anchor),
+        None,
+    )
+    if match is None:
+        return None
+    source_info = inputs.source_program.source_map.get(match.source_node_id)
+    if source_info is not None and source_info.kind != "assignment":
+        return None
+    value_name = match.debug.get("source_name") or (source_info.name if source_info is not None else None)
+    if value_name is None:
+        return None
+    consumer_id = _next_statement_after_node(inputs.source_program, match.source_node_id)
+    return SourceValueSlot(
+        producer_node_id=match.source_node_id,
+        consumer_node_id=consumer_id,
+        value_name=str(value_name),
+    )
+
+
+def _load_bindings_for_slot(computation: DeltaComputation, slot: SourceValueSlot) -> dict[str, ast.expr]:
+    load_buffers = sorted(_collect_load_buffers(computation.value))
+    if not load_buffers:
+        return {}
+    if len(load_buffers) > 1:
+        raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
+    return {
+        _load_placeholder(load_buffers[0]): ast.Name(id=slot.value_name, ctx=ast.Load()),
+    }
+
+
+def _slot_rank_is_compatible(
+    snapshot: ValueSnapshot,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+) -> bool:
+    index_symbols = _semantic_index_symbols(computation, lowering)
+    if not index_symbols:
+        return True
+    return len(snapshot.shape) == len(index_symbols)
+
+
+def _index_bindings_for_source(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    slot: SourceValueSlot,
+) -> dict[str, ast.expr]:
+    return next(iter(_index_binding_candidates(inputs, computation, None, slot)), {})
+
+
+def _index_binding_candidates(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering | None,
+    slot: SourceValueSlot,
+) -> Iterable[dict[str, ast.expr]]:
+    index_symbols = _semantic_index_symbols(computation, lowering)
+    if not index_symbols:
+        yield {}
+        return
+
+    slot_snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
+    if slot_snapshot is None:
+        raise UnsupportedSynthesisError(f"no runtime snapshot for source slot {slot.producer_node_id!r}")
+
+    if len(slot_snapshot.shape) < len(index_symbols):
+        raise UnsupportedSynthesisError(
+            f"source slot rank {len(slot_snapshot.shape)} cannot bind {len(index_symbols)} delta indexes"
+        )
+
+    candidate_lists = [
+        _coordinate_candidates_for_axis(inputs, slot_snapshot, slot, axis)
+        for axis in range(len(index_symbols))
+    ]
+    missing = [symbol for symbol, candidates in zip(index_symbols, candidate_lists, strict=True) if not candidates]
+    if missing:
+        raise UnsupportedSynthesisError("no source coordinate candidates for delta indexes: " + ", ".join(missing))
+
+    for candidate_tuple in product(*candidate_lists):
+        yield {
+            _index_placeholder(symbol): expr
+            for symbol, expr in zip(index_symbols, candidate_tuple, strict=True)
+        }
+
+
+def _source_holes_for_bindings(slot: SourceValueSlot, computation: DeltaComputation):
+    for buffer in sorted(_collect_load_buffers(computation.value)):
+        yield SourceValueHole(_load_placeholder(buffer), source_node_id=slot.producer_node_id, value_name=slot.value_name)
+    for symbol in sorted(_collect_index_symbols(computation.value)):
+        yield SourceValueHole(_index_placeholder(symbol), value_name=symbol)
+
+
+def _semantic_index_symbols(computation: DeltaComputation, lowering: DeltaLowering | None) -> list[str]:
+    symbols = _collect_index_symbols(computation.value)
+    if not symbols:
+        return []
+    if lowering is None or lowering.loop_body is None:
+        return sorted(symbols)
+    ordered_loop_symbols = sorted(lowering.loop_body.var_ranges, key=_loop_symbol_sort_key)
+    ordered = [symbol for symbol in ordered_loop_symbols if symbol in symbols]
+    ordered.extend(symbol for symbol in sorted(symbols) if symbol not in ordered)
+    return ordered
+
+
+def _loop_symbol_sort_key(symbol: str) -> tuple[int, str]:
+    if len(symbol) > 1 and symbol[0] == "p" and symbol[1:].isdigit():
+        return int(symbol[1:]), symbol
+    return 10_000, symbol
+
+
+def _snapshot_for_source_node(snapshots: list[ValueSnapshot], source_node_id: SourceNodeId) -> ValueSnapshot | None:
+    return next((snapshot for snapshot in snapshots if snapshot.source_node_id == source_node_id), None)
+
+
+def _coordinate_candidates_for_axis(
+    inputs: SynthesisInputs,
+    slot_snapshot: ValueSnapshot,
+    slot: SourceValueSlot,
+    axis: int,
+) -> list[ast.expr]:
+    del slot
+    in_scope_names = _in_scope_names(inputs.source_program, slot_snapshot.source_node_id)
+    if not in_scope_names:
+        return []
+    in_scope = set(in_scope_names)
+    dim = slot_snapshot.shape[axis]
+    vector_names = _runtime_vector_names(inputs.source_runtime.capture.snapshots, in_scope, dim)
+    scalar_names = _runtime_scalar_names(slot_snapshot, in_scope)
+
+    candidates: list[ast.expr] = []
+    seen: set[str] = set()
+
+    def add_expr(expr: ast.expr) -> None:
+        key = ast.unparse(expr)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(expr)
+
+    for vector_name in vector_names:
+        vector_expr = _broadcast_axis_expr(vector_name, axis, len(slot_snapshot.shape))
+        add_expr(vector_expr)
+
+    for vector_name in vector_names:
+        vector_suffix = _name_suffix(vector_name)
+        vector_expr = _broadcast_axis_expr(vector_name, axis, len(slot_snapshot.shape))
+        for scalar_name in scalar_names:
+            if scalar_name == vector_name:
+                continue
+            if _name_suffix(scalar_name) != vector_suffix:
+                continue
+            add_expr(ast.BinOp(left=ast.Name(id=scalar_name, ctx=ast.Load()), op=ast.Add(), right=copy.deepcopy(vector_expr)))
+
+    return candidates
+
+
+def _runtime_vector_names(snapshots: list[ValueSnapshot], in_scope: set[str], dim: int) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for snapshot in snapshots:
+        name = snapshot.assigned_name or snapshot.name
+        if name in seen or name not in in_scope:
+            continue
+        if snapshot.shape != (dim,):
+            continue
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def _runtime_scalar_names(slot_snapshot: ValueSnapshot, in_scope: set[str]) -> list[str]:
+    names: list[str] = []
+    for name in slot_snapshot.loop_vars:
+        if name in in_scope and name not in names:
+            names.append(name)
+    return names
+
+
+def _broadcast_axis_expr(name: str, axis: int, rank: int) -> ast.expr:
+    if rank == 1:
+        return ast.Name(id=name, ctx=ast.Load())
+    slices: list[ast.expr | None] = [None] * rank
+    slices[axis] = ast.Slice(lower=None, upper=None, step=None)
+    return ast.Subscript(
+        value=ast.Name(id=name, ctx=ast.Load()),
+        slice=ast.Tuple(elts=[_slice_to_ast(item) for item in slices], ctx=ast.Load()),
+        ctx=ast.Load(),
+    )
+
+
+def _slice_to_ast(value: ast.expr | None) -> ast.expr:
+    if value is None:
+        return ast.Constant(value=None)
+    return value
+
+
+def _name_suffix(name: str) -> str:
+    return name.rsplit("_", 1)[-1]
+
+
+def _in_scope_names(source_program: SourceProgram, source_node_id: SourceNodeId | None) -> list[str]:
+    if source_node_id is None:
+        return []
+    source_info = source_program.source_map.get(source_node_id)
+    if source_info is None:
+        return []
+    function = source_program.functions.get(source_info.function_name)
+    if function is None:
+        return []
+    initial = [arg.arg for arg in function.node.args.args]
+    names = _in_scope_names_from_statements(function.node.body, source_node_id, initial)
+    return names or []
+
+
+def _in_scope_names_from_statements(
+    statements: list[ast.stmt],
+    source_node_id: SourceNodeId,
+    incoming: list[str],
+) -> list[str] | None:
+    names = list(incoming)
+    for stmt in statements:
+        if get_source_node_id(stmt) == source_node_id:
+            return names
+
+        nested_incoming = list(names)
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _append_unique(nested_incoming, _target_names(stmt.target))
+            found = _in_scope_names_from_statements(stmt.body, source_node_id, nested_incoming)
+            if found is not None:
+                return found
+            found = _in_scope_names_from_statements(stmt.orelse, source_node_id, names)
+            if found is not None:
+                return found
+        elif isinstance(stmt, (ast.While, ast.If)):
+            found = _in_scope_names_from_statements(stmt.body, source_node_id, names)
+            if found is not None:
+                return found
+            found = _in_scope_names_from_statements(stmt.orelse, source_node_id, names)
+            if found is not None:
+                return found
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            found = _in_scope_names_from_statements(stmt.body, source_node_id, names)
+            if found is not None:
+                return found
+        elif isinstance(stmt, ast.Try):
+            for body in (stmt.body, stmt.orelse, stmt.finalbody, *(handler.body for handler in stmt.handlers)):
+                found = _in_scope_names_from_statements(body, source_node_id, names)
+                if found is not None:
+                    return found
+
+        _append_unique(names, _assigned_names(stmt))
     return None
+
+
+def _append_unique(names: list[str], additions: Iterable[str]) -> None:
+    for name in additions:
+        if name not in names:
+            names.append(name)
+
+
+def _assigned_names(stmt: ast.stmt) -> list[str]:
+    if isinstance(stmt, ast.Assign):
+        return [name for target in stmt.targets for name in _target_names(target)]
+    if isinstance(stmt, ast.AnnAssign):
+        return _target_names(stmt.target)
+    if isinstance(stmt, ast.AugAssign):
+        return _target_names(stmt.target)
+    return []
+
+
+def _target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for item in target.elts for name in _target_names(item)]
+    return []
+
+
+def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) -> ast.expr:
+    if not isinstance(expr, DeltaExpr):
+        return _literal_expr(expr)
+
+    if expr.op == "load" and len(expr.args) == 2:
+        placeholder = _load_placeholder(str(expr.args[0]))
+        if placeholder not in bindings:
+            raise UnsupportedSynthesisError(f"no source binding for delta load buffer {expr.args[0]!r}")
+        return copy.deepcopy(bindings[placeholder])
+
+    if expr.op == "index" and len(expr.args) == 1:
+        placeholder = _index_placeholder(str(expr.args[0]))
+        if placeholder not in bindings:
+            raise UnsupportedSynthesisError(f"no source binding for delta index {expr.args[0]!r}")
+        return copy.deepcopy(bindings[placeholder])
+
+    if expr.op == "where" and len(expr.args) == 3:
+        return ast.Call(
+            func=_parse_expr("tl.where"),
+            args=[
+                _delta_expr_to_ast(expr.args[0], bindings),
+                _delta_expr_to_ast(expr.args[1], bindings),
+                _delta_expr_to_ast(expr.args[2], bindings),
+            ],
+            keywords=[],
+        )
+
+    if expr.op == "logical_not" and len(expr.args) == 1:
+        return ast.UnaryOp(op=ast.Invert(), operand=_delta_expr_to_ast(expr.args[0], bindings))
+
+    if expr.op in {"le", "lt", "ge", "gt", "eq"} and len(expr.args) == 2:
+        return ast.Compare(
+            left=_delta_expr_to_ast(expr.args[0], bindings),
+            ops=[_compare_operator(expr.op)],
+            comparators=[_delta_expr_to_ast(expr.args[1], bindings)],
+        )
+
+    if expr.op in {"logical_and", "logical_or", "add", "sub", "mul", "truediv"} and len(expr.args) == 2:
+        return ast.BinOp(
+            left=_delta_expr_to_ast(expr.args[0], bindings),
+            op=_binary_operator(expr.op),
+            right=_delta_expr_to_ast(expr.args[1], bindings),
+        )
+
+    raise UnsupportedSynthesisError(f"unsupported compiled delta expression op: {expr.op}")
+
+
+def _collect_load_buffers(expr: DeltaExpr | object) -> set[str]:
+    if not isinstance(expr, DeltaExpr):
+        return set()
+    buffers = {str(expr.args[0])} if expr.op == "load" and expr.args else set()
+    for arg in expr.args:
+        buffers.update(_collect_load_buffers(arg))
+    return buffers
+
+
+def _collect_index_symbols(expr: DeltaExpr | object) -> set[str]:
+    if not isinstance(expr, DeltaExpr):
+        return set()
+    symbols = {str(expr.args[0])} if expr.op == "index" and expr.args else set()
+    if expr.op == "load":
+        return symbols
+    for arg in expr.args:
+        symbols.update(_collect_index_symbols(arg))
+    return symbols
+
+
+def _load_placeholder(buffer: str) -> str:
+    return f"__load_{_identifier_suffix(buffer)}"
+
+
+def _index_placeholder(symbol: str) -> str:
+    return f"__index_{_identifier_suffix(symbol)}"
+
+
+def _identifier_suffix(value: str) -> str:
+    return "".join(character if character.isalnum() else "_" for character in value)
+
+
+def _next_statement_after_node(source_program: SourceProgram, node_id: SourceNodeId) -> SourceNodeId | None:
+    for function in source_program.functions.values():
+        next_id = _next_statement_after_node_in_statements(function.node.body, node_id)
+        if next_id is not None:
+            return next_id
+    return None
+
+
+def _next_statement_after_node_in_statements(statements: list[ast.stmt], node_id: SourceNodeId) -> SourceNodeId | None:
+    for index, stmt in enumerate(statements):
+        if get_source_node_id(stmt) == node_id:
+            for candidate in statements[index + 1:]:
+                candidate_id = get_source_node_id(candidate)
+                if candidate_id is not None:
+                    return candidate_id
+            return None
+        for body in _nested_statement_lists(stmt):
+            next_id = _next_statement_after_node_in_statements(body, node_id)
+            if next_id is not None:
+                return next_id
+    return None
+
+
+def _nested_statement_lists(stmt: ast.stmt) -> tuple[list[ast.stmt], ...]:
+    bodies: list[list[ast.stmt]] = []
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.If)):
+        bodies.extend([stmt.body, stmt.orelse])
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        bodies.append(stmt.body)
+    if isinstance(stmt, ast.Try):
+        bodies.extend([stmt.body, stmt.orelse, stmt.finalbody])
+        bodies.extend(handler.body for handler in stmt.handlers)
+    return tuple(bodies)
+
+
+def _compare_operator(op: str) -> ast.cmpop:
+    mapping: dict[str, ast.cmpop] = {
+        "le": ast.LtE(),
+        "lt": ast.Lt(),
+        "ge": ast.GtE(),
+        "gt": ast.Gt(),
+        "eq": ast.Eq(),
+    }
+    return mapping[op]
+
+
+def _binary_operator(op: str) -> ast.operator:
+    mapping: dict[str, ast.operator] = {
+        "logical_and": ast.BitAnd(),
+        "logical_or": ast.BitOr(),
+        "add": ast.Add(),
+        "sub": ast.Sub(),
+        "mul": ast.Mult(),
+        "truediv": ast.Div(),
+    }
+    return mapping[op]
+
+
+def _literal_expr(value: object) -> ast.expr:
+    if value == float("-inf"):
+        return _parse_expr('-float("inf")')
+    return ast.Constant(value=value)
+
+
+def _parse_expr(source: str) -> ast.expr:
+    return ast.parse(source, mode="eval").body
+
+
+def _fresh_helper_name(source_program: SourceProgram, preferred_index: int) -> str:
+    taken = _top_level_defined_names(source_program.ast)
+    index = max(0, preferred_index)
+    while True:
+        candidate = f"_kernmorph_delta_{index}"
+        if candidate not in taken:
+            return candidate
+        index += 1
+
+
+def _top_level_defined_names(module_ast: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for stmt in module_ast.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(stmt.name)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                names.update(_target_names(target))
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+    return names
 
 
 def _load_candidate_function(source: str, function_name: str, candidate_name: str):
     digest = hashlib.sha1(f"{candidate_name}\n{source}".encode("utf-8")).hexdigest()[:12]
     module_name = f"_kernmorph_candidate_{digest}"
+    filename = f"<{module_name}.py>"
     module = ModuleType(module_name)
-    module.__file__ = f"<{module_name}>"
+    module.__file__ = filename
     sys.modules[module_name] = module
-    exec(compile(source, module.__file__, "exec"), module.__dict__)
+    linecache.cache[filename] = (len(source), None, source.splitlines(keepends=True), filename)
+    exec(compile(source, filename, "exec"), module.__dict__)
     try:
         candidate_fn = getattr(module, function_name)
     except AttributeError as exc:
@@ -321,6 +968,34 @@ def _clone_value(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _clone_value(item) for key, item in value.items()}
     return copy.deepcopy(value)
+
+
+def _align_outputs_for_compare(actual: Any, expected: Any, dtype_label: str) -> tuple[Any, Any]:
+    dtype = _dtype_for_label(dtype_label)
+    return _cast_floating_tensors(actual, dtype), _cast_floating_tensors(expected, dtype)
+
+
+def _cast_floating_tensors(value: Any, dtype: torch.dtype) -> Any:
+    if torch.is_tensor(value):
+        return value.to(dtype=dtype) if value.is_floating_point() else value
+    if isinstance(value, tuple):
+        return tuple(_cast_floating_tensors(item, dtype) for item in value)
+    if isinstance(value, list):
+        return [_cast_floating_tensors(item, dtype) for item in value]
+    if isinstance(value, dict):
+        return {key: _cast_floating_tensors(item, dtype) for key, item in value.items()}
+    return value
+
+
+def _dtype_for_label(dtype_label: str) -> torch.dtype:
+    labels = {
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+        "fp32": torch.float32,
+    }
+    if dtype_label not in labels:
+        raise ValueError(f"unsupported metrics dtype label: {dtype_label}")
+    return labels[dtype_label]
 
 
 def _example_dtype_label(task_inputs: tuple[Any, ...]) -> str:

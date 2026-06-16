@@ -8,6 +8,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from kernmorph.source_ir import SourceProgram, parse_source_program
 from kernmorph.triton import ValueCapture, interpret_callable_with_values
 
 
@@ -20,20 +21,25 @@ class SourceRuntimeCaptureResult:
     """Result wrapper for executing source.py under the Triton interpreter."""
 
     capture: ValueCapture
+    source_program: SourceProgram
 
     def summary(self) -> dict:
         names = Counter(snapshot.name for snapshot in self.capture.snapshots)
         functions = Counter(snapshot.fn_name for snapshot in self.capture.snapshots)
-        values: dict[tuple[str | None, str, int | None, tuple[int, ...], str], int] = Counter(
+        values: dict[tuple[str, tuple[int, ...], str], int] = Counter(
             (
-                snapshot.fn_name,
-                snapshot.name,
-                snapshot.line,
+                snapshot.source_node_id,
                 snapshot.shape,
                 snapshot.dtype,
             )
             for snapshot in self.capture.snapshots
+            if snapshot.source_node_id is not None
         )
+        debug_by_node = {
+            snapshot.source_node_id: snapshot
+            for snapshot in self.capture.snapshots
+            if snapshot.source_node_id is not None
+        }
         return {
             "status": "available",
             "snapshots": len(self.capture.snapshots),
@@ -41,14 +47,13 @@ class SourceRuntimeCaptureResult:
             "functions": {str(key): value for key, value in sorted(functions.items(), key=lambda item: str(item[0]))},
             "values": [
                 {
-                    "fn": fn_name,
-                    "name": name,
-                    "line": line,
+                    "source_node_id": source_node_id,
+                    "debug": _snapshot_debug(debug_by_node[source_node_id]),
                     "shape": list(shape),
                     "dtype": dtype,
                     "count": count,
                 }
-                for (fn_name, name, line, shape, dtype), count in sorted(values.items(), key=lambda item: str(item[0]))
+                for (source_node_id, shape, dtype), count in sorted(values.items(), key=lambda item: str(item[0]))
             ],
         }
 
@@ -58,16 +63,38 @@ def capture_source_triton_values_for_task(
     example_inputs: tuple[Any, ...],
 ) -> SourceRuntimeCaptureResult:
     """Execute source.py's task-local entry point under the Triton interpreter."""
-    return SourceRuntimeCaptureResult(capture=_capture_source_entrypoint(task_dir, example_inputs))
+    source_path = Path(task_dir).resolve() / "source.py"
+    source_program = parse_source_program(source_path)
+    capture = _capture_source_entrypoint(source_path, example_inputs)
+    _require_source_node_ids(capture)
+    return SourceRuntimeCaptureResult(capture=capture, source_program=source_program)
 
 
-def _capture_source_entrypoint(task_dir: Path, example_inputs: tuple[Any, ...]) -> ValueCapture:
+def _capture_source_entrypoint(source_path: Path, example_inputs: tuple[Any, ...]) -> ValueCapture:
     """Run run_kernmorph_source under the Triton interpreter value recorder."""
-    source_module = _load_source_module(Path(task_dir).resolve() / "source.py")
+    source_module = _load_source_module(source_path)
     entrypoint = getattr(source_module, "run_kernmorph_source", None)
     if entrypoint is None:
         raise SourceRuntimeCaptureError("source.py must define run_kernmorph_source(*task_inputs)")
     return interpret_callable_with_values(entrypoint, *example_inputs)
+
+
+def _require_source_node_ids(capture: ValueCapture) -> None:
+    for snapshot in capture.snapshots:
+        if snapshot.source_node_id is None:
+            location = f"{snapshot.fn_name}:{snapshot.line}" if snapshot.line is not None else str(snapshot.fn_name)
+            raise SourceRuntimeCaptureError(
+                f"Triton value capture missing SourceNodeId for {snapshot.name!r} at {location}"
+            )
+
+
+def _snapshot_debug(snapshot) -> dict[str, Any]:
+    return {
+        "assigned_name": snapshot.assigned_name,
+        "fn_name": snapshot.fn_name,
+        "line": snapshot.line,
+        "source_expr_id": snapshot.source_expr_id,
+    }
 
 
 def _load_source_module(path: Path) -> ModuleType:

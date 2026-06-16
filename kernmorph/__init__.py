@@ -1,3 +1,4 @@
+from kernmorph.delta_semantics import DeltaComputation, DeltaExpr
 from kernmorph.fx_export import TaskFxGraphs, TaskGraphExportError, diff_task_fx_graphs, export_task_graphs
 from kernmorph.graph_diff import DagEdge, DagNode, FxDag, OverlayEdge, OverlayGraph, OverlayNode
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES
@@ -8,6 +9,16 @@ from kernmorph.pipeline import (
     collect_synthesis_inputs_for_task,
 )
 from kernmorph.synthesis import CandidateSynthesis, ProgramCandidate, SynthesisConfig, SynthesisInputs
+from kernmorph.source_ir import (
+    DeltaFragment,
+    DeltaSplice,
+    SourceCut,
+    SourceNodeId,
+    SourceProgram,
+    SourceValueHole,
+    SourceValueSlot,
+    SynthesisPatch,
+)
 from kernmorph.visualize import overlay_to_dot, print_overlay_dot
 from kernmorph.version import __version__
 
@@ -22,9 +33,19 @@ __all__ = [
     "OverlayGraph",
     "OverlayNode",
     "CandidateSynthesis",
+    "DeltaComputation",
+    "DeltaExpr",
+    "DeltaFragment",
+    "DeltaSplice",
     "PipelineEvidence",
     "ProgramCandidate",
+    "SourceCut",
+    "SourceNodeId",
+    "SourceProgram",
+    "SourceValueHole",
+    "SourceValueSlot",
     "SynthesisInputs",
+    "SynthesisPatch",
     "SynthesisConfig",
     "TaskFxGraphs",
     "TaskGraphExportError",

@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from kernmorph.inductor_bridge import InductorExpr, InductorLoopBody
+
+
+class UnsupportedDeltaSemanticsError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class DeltaExpr:
+    """Target delta expression compiled from Inductor LoopBody."""
+
+    op: str
+    args: tuple[Any, ...] = ()
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "op": self.op,
+            "args": [_summary_value(arg) for arg in self.args],
+        }
+
+
+@dataclass(frozen=True)
+class DeltaComputation:
+    """A compiled LoopBody store: output[index] = value."""
+
+    store_buffer: str
+    store_index: DeltaExpr | Any
+    value: DeltaExpr | Any
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "store_buffer": self.store_buffer,
+            "store_index": _summary_value(self.store_index),
+            "value": _summary_value(self.value),
+        }
+
+
+def compile_loop_body_delta(loop_body: InductorLoopBody) -> DeltaComputation:
+    """Compile an Inductor LoopBody store expression into generic delta IR."""
+    return DeltaComputation(
+        store_buffer=loop_body.store_buffer,
+        store_index=_compile_value(loop_body.store_index),
+        value=_compile_value(loop_body.store_value),
+    )
+
+
+def _compile_value(value: Any) -> DeltaExpr | Any:
+    if not isinstance(value, InductorExpr):
+        return value
+
+    if value.op == "index":
+        if len(value.args) != 1:
+            raise UnsupportedDeltaSemanticsError(f"index expects 1 arg, got {len(value.args)}")
+        return DeltaExpr("index", (str(value.args[0]),))
+
+    if value.op == "constant":
+        if len(value.args) != 1:
+            raise UnsupportedDeltaSemanticsError(f"constant expects 1 arg, got {len(value.args)}")
+        return value.args[0]
+
+    if value.op == "load":
+        if len(value.args) != 2:
+            raise UnsupportedDeltaSemanticsError(f"load expects 2 args, got {len(value.args)}")
+        return DeltaExpr("load", (str(value.args[0]), _compile_value(value.args[1])))
+
+    supported_arities = {
+        "where": 3,
+        "logical_not": 1,
+        "le": 2,
+        "lt": 2,
+        "ge": 2,
+        "gt": 2,
+        "eq": 2,
+        "add": 2,
+        "sub": 2,
+        "mul": 2,
+        "truediv": 2,
+        "logical_and": 2,
+        "logical_or": 2,
+    }
+    arity = supported_arities.get(value.op)
+    if arity is None:
+        raise UnsupportedDeltaSemanticsError(f"unsupported Inductor delta op: {value.op}")
+    if len(value.args) != arity:
+        raise UnsupportedDeltaSemanticsError(f"{value.op} expects {arity} args, got {len(value.args)}")
+    return DeltaExpr(value.op, tuple(_compile_value(arg) for arg in value.args))
+
+
+def _summary_value(value: Any) -> Any:
+    if isinstance(value, DeltaExpr):
+        return value.summary()
+    return value

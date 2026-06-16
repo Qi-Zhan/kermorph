@@ -1,0 +1,696 @@
+from __future__ import annotations
+
+import ast as py_ast
+import copy
+import hashlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, TypeAlias
+
+
+SourceNodeId: TypeAlias = str
+
+SOURCE_NODE_ID_ATTR = "_kernmorph_source_node_id"
+SOURCE_EXPR_ID_ATTR = "_kernmorph_source_expr_id"
+
+
+@dataclass(frozen=True)
+class SourceSpan:
+    """Line/column metadata for a source AST node."""
+
+    path: Path
+    line: int | None
+    column: int | None
+    end_line: int | None
+    end_column: int | None
+
+    def display(self) -> str:
+        if self.line is None:
+            return str(self.path)
+        return f"{self.path}:{self.line}:{(self.column or 0) + 1}"
+
+
+@dataclass(frozen=True)
+class SourceNodeInfo:
+    """Debug metadata for one stable source AST node identity."""
+
+    node_id: SourceNodeId
+    kind: str
+    function_name: str
+    span: SourceSpan
+    name: str | None = None
+    detail: str | None = None
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "id": self.node_id,
+            "kind": self.kind,
+            "function": self.function_name,
+            "span": self.span.display(),
+        }
+        if self.name is not None:
+            result["name"] = self.name
+        if self.detail is not None:
+            result["detail"] = self.detail
+        return result
+
+
+@dataclass(frozen=True)
+class SourceFunction:
+    """A Python function defined in source.py."""
+
+    name: str
+    node_id: SourceNodeId
+    node: py_ast.FunctionDef | py_ast.AsyncFunctionDef
+    span: SourceSpan
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "node_id": self.node_id,
+            "span": self.span.display(),
+        }
+
+
+@dataclass(frozen=True)
+class TritonKernel(SourceFunction):
+    """A @triton.jit function that can be targeted by source value-flow splices."""
+
+    launched_from_entrypoint: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        result = super().summary()
+        result["launched_from_entrypoint"] = self.launched_from_entrypoint
+        return result
+
+
+@dataclass(frozen=True)
+class SourceProgram:
+    """AST-backed representation of source.py."""
+
+    path: Path
+    ast: py_ast.Module
+    functions: dict[str, SourceFunction]
+    kernels: dict[str, TritonKernel]
+    source_map: dict[SourceNodeId, SourceNodeInfo]
+    line_count: int = 0
+    byte_count: int = 0
+    sha1: str = ""
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "lines": self.line_count,
+            "bytes": self.byte_count,
+            "sha1": self.sha1,
+            "functions": sorted(self.functions),
+            "kernels": sorted(self.kernels),
+            "source_nodes": len(self.source_map),
+        }
+
+
+@dataclass(frozen=True)
+class SourceValueHole:
+    """One value made available by cutting a source value-flow region."""
+
+    name: str
+    source_node_id: SourceNodeId | None = None
+    value_name: str | None = None
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"name": self.name}
+        if self.source_node_id is not None:
+            result["source_node_id"] = self.source_node_id
+        if self.value_name is not None:
+            result["value_name"] = self.value_name
+        return result
+
+
+@dataclass(frozen=True)
+class SourceValueSlot:
+    """Continuation point where a fragment output is wired back into source."""
+
+    producer_node_id: SourceNodeId
+    value_name: str
+    consumer_node_id: SourceNodeId | None = None
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "producer_node_id": self.producer_node_id,
+            "value_name": self.value_name,
+        }
+        if self.consumer_node_id is not None:
+            result["consumer_node_id"] = self.consumer_node_id
+        return result
+
+
+@dataclass(frozen=True)
+class SourceCut:
+    """A source value-flow cut that exposes holes and a continuation slot."""
+
+    slot: SourceValueSlot
+    input_holes: tuple[SourceValueHole, ...] = ()
+    dropped_node_ids: tuple[SourceNodeId, ...] = ()
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot.summary(),
+            "input_holes": [hole.summary() for hole in self.input_holes],
+            "dropped_node_ids": list(self.dropped_node_ids),
+        }
+
+
+@dataclass(frozen=True)
+class DeltaFragment:
+    """Source-language AST fragment produced from a target delta semantic tree."""
+
+    statements: tuple[py_ast.stmt, ...]
+    output_name: str | None = None
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "statements": [_unparse_fragment_node(stmt) for stmt in self.statements],
+        }
+        if self.output_name is not None:
+            result["output_name"] = self.output_name
+        return result
+
+
+@dataclass(frozen=True)
+class DeltaSplice:
+    """Attach one semantic delta fragment to a cut source value-flow slot."""
+
+    cut: SourceCut
+    fragment: DeltaFragment
+    bindings: dict[str, py_ast.expr] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "cut": self.cut.summary(),
+            "fragment": self.fragment.summary(),
+            "bindings": {name: _unparse_fragment_node(expr) for name, expr in self.bindings.items()},
+        }
+        if self.metadata:
+            result["metadata"] = dict(self.metadata)
+        return result
+
+
+@dataclass(frozen=True)
+class SynthesisPatch:
+    """Semantic delta splices plus strategy metadata."""
+
+    splices: tuple[DeltaSplice, ...]
+    helper_functions: tuple[py_ast.FunctionDef | py_ast.AsyncFunctionDef, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "splices": [splice.summary() for splice in self.splices],
+            "helper_functions": [function.name for function in self.helper_functions],
+            "metadata": dict(self.metadata),
+        }
+
+
+def _unparse_fragment_node(node: py_ast.AST) -> str:
+    return py_ast.unparse(py_ast.fix_missing_locations(copy.deepcopy(node)))
+
+
+def parse_source_program(path: Path, text: str | None = None) -> SourceProgram:
+    """Parse source.py into an annotated AST IR."""
+    path = Path(path)
+    source = text if text is not None else path.read_text(encoding="utf-8")
+    module_ast = py_ast.parse(source, filename=str(path))
+    functions = _top_level_functions(module_ast)
+    kernel_names = {name for name, node in functions.items() if _is_triton_jit_function(node)}
+    launched_kernel_names = _launched_kernel_names(functions.get("run_kernmorph_source"), kernel_names)
+
+    source_map: dict[SourceNodeId, SourceNodeInfo] = {}
+    function_objects: dict[str, SourceFunction] = {}
+    kernel_objects: dict[str, TritonKernel] = {}
+
+    for name, node in functions.items():
+        kind = "kernel" if name in kernel_names else "function"
+        annotator = _FunctionAnnotator(
+            path=path,
+            function_name=name,
+            function_kind=kind,
+            source_map=source_map,
+        )
+        node_id = annotator.annotate(node)
+        span = _span(path, node)
+        if name in kernel_names:
+            kernel = TritonKernel(
+                name=name,
+                node_id=node_id,
+                node=node,
+                span=span,
+                launched_from_entrypoint=name in launched_kernel_names,
+            )
+            kernel_objects[name] = kernel
+            function_objects[name] = kernel
+        else:
+            function_objects[name] = SourceFunction(name=name, node_id=node_id, node=node, span=span)
+
+    return SourceProgram(
+        path=path,
+        ast=module_ast,
+        functions=function_objects,
+        kernels=kernel_objects,
+        source_map=source_map,
+        line_count=len(source.splitlines()),
+        byte_count=len(source.encode("utf-8")),
+        sha1=hashlib.sha1(source.encode("utf-8")).hexdigest(),
+    )
+
+
+def annotate_function_ast_nodes(
+    module_ast: py_ast.Module,
+    function_name: str,
+    function_kind: str = "kernel",
+    path: Path | None = None,
+) -> dict[SourceNodeId, SourceNodeInfo]:
+    """Annotate a parsed function module using the same IDs as SourceProgram."""
+    source_map: dict[SourceNodeId, SourceNodeInfo] = {}
+    functions = _top_level_functions(module_ast)
+    function = functions.get(function_name)
+    if function is None:
+        return source_map
+    _FunctionAnnotator(
+        path=path or Path("<source>"),
+        function_name=function_name,
+        function_kind=function_kind,
+        source_map=source_map,
+    ).annotate(function)
+    return source_map
+
+
+def get_source_node_id(node: py_ast.AST) -> SourceNodeId | None:
+    return getattr(node, SOURCE_NODE_ID_ATTR, None)
+
+
+def get_source_expr_id(node: py_ast.AST) -> SourceNodeId | None:
+    return getattr(node, SOURCE_EXPR_ID_ATTR, None)
+
+
+def render_candidate_source(
+    source_program: SourceProgram,
+    patch: SynthesisPatch,
+    function_name: str,
+    entrypoint_name: str = "run_kernmorph_source",
+) -> str:
+    """Apply semantic delta splices and render candidate source."""
+    module_ast = copy.deepcopy(source_program.ast)
+    applier = _SpliceRenderer(patch, entrypoint_name=entrypoint_name, function_name=function_name)
+    patched = applier.visit(module_ast)
+    _insert_helper_functions(patched, patch.helper_functions)
+    py_ast.fix_missing_locations(patched)
+    return py_ast.unparse(patched) + "\n"
+
+
+def _insert_helper_functions(
+    module_ast: py_ast.Module,
+    helper_functions: tuple[py_ast.FunctionDef | py_ast.AsyncFunctionDef, ...],
+) -> None:
+    if not helper_functions:
+        return
+    insert_at = 0
+    if (
+        module_ast.body
+        and isinstance(module_ast.body[0], py_ast.Expr)
+        and isinstance(module_ast.body[0].value, py_ast.Constant)
+        and isinstance(module_ast.body[0].value.value, str)
+    ):
+        insert_at = 1
+    while insert_at < len(module_ast.body) and isinstance(module_ast.body[insert_at], (py_ast.Import, py_ast.ImportFrom)):
+        insert_at += 1
+    module_ast.body[insert_at:insert_at] = [copy.deepcopy(function) for function in helper_functions]
+
+
+class _FunctionAnnotator:
+    def __init__(
+        self,
+        path: Path,
+        function_name: str,
+        function_kind: str,
+        source_map: dict[SourceNodeId, SourceNodeInfo],
+    ) -> None:
+        self.path = path
+        self.function_name = function_name
+        self.function_kind = function_kind
+        self.base_id = f"{function_kind}:{function_name}"
+        self.source_map = source_map
+
+    def annotate(self, node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> SourceNodeId:
+        self._record(node, self.base_id, "function", name=self.function_name)
+        self._annotate_stmt_list(node.body, f"{self.base_id}/body")
+        return self.base_id
+
+    def _annotate_stmt_list(self, statements: list[py_ast.stmt], path: str) -> None:
+        for index, stmt in enumerate(statements):
+            stmt_path = f"{path}/stmt:{index}"
+            self._annotate_stmt(stmt, stmt_path)
+
+    def _annotate_stmt(self, stmt: py_ast.stmt, path: str) -> SourceNodeId | None:
+        if isinstance(stmt, py_ast.Assign):
+            target = _assign_target_name(stmt.targets[0]) if stmt.targets else None
+            target_label = target or _target_debug(stmt.targets[0]) if stmt.targets else "unknown"
+            node_id = f"{path}/assign:{target_label}"
+            self._record(stmt, node_id, "assignment", name=target)
+            self._annotate_expr(stmt.value, f"{node_id}/value")
+            for target_node in stmt.targets:
+                self._annotate_expr(target_node, f"{node_id}/target")
+            return node_id
+
+        if isinstance(stmt, py_ast.AnnAssign):
+            target = _assign_target_name(stmt.target)
+            target_label = target or _target_debug(stmt.target)
+            node_id = f"{path}/annassign:{target_label}"
+            self._record(stmt, node_id, "assignment", name=target)
+            if stmt.value is not None:
+                self._annotate_expr(stmt.value, f"{node_id}/value")
+            self._annotate_expr(stmt.target, f"{node_id}/target")
+            return node_id
+
+        if isinstance(stmt, py_ast.AugAssign):
+            target = _assign_target_name(stmt.target)
+            target_label = target or _target_debug(stmt.target)
+            op_name = type(stmt.op).__name__
+            node_id = f"{path}/augassign:{target_label}:{op_name}"
+            self._record(stmt, node_id, "assignment", name=target, detail=op_name)
+            self._annotate_expr(stmt.value, f"{node_id}/value")
+            self._annotate_expr(stmt.target, f"{node_id}/target")
+            return node_id
+
+        if isinstance(stmt, py_ast.Return):
+            node_id = f"{path}/return"
+            self._record(stmt, node_id, "return")
+            if stmt.value is not None:
+                self._annotate_expr(stmt.value, f"{node_id}/value")
+            return node_id
+
+        if isinstance(stmt, py_ast.For):
+            target = _target_debug(stmt.target)
+            node_id = f"{path}/for:{target}"
+            self._record(stmt, node_id, "loop", name=target)
+            self._annotate_expr(stmt.iter, f"{node_id}/iter")
+            self._annotate_stmt_list(stmt.body, f"{node_id}/body")
+            self._annotate_stmt_list(stmt.orelse, f"{node_id}/orelse")
+            return node_id
+
+        if isinstance(stmt, py_ast.While):
+            node_id = f"{path}/while"
+            self._record(stmt, node_id, "loop")
+            self._annotate_expr(stmt.test, f"{node_id}/test")
+            self._annotate_stmt_list(stmt.body, f"{node_id}/body")
+            self._annotate_stmt_list(stmt.orelse, f"{node_id}/orelse")
+            return node_id
+
+        if isinstance(stmt, py_ast.If):
+            node_id = f"{path}/if"
+            self._record(stmt, node_id, "branch")
+            self._annotate_expr(stmt.test, f"{node_id}/test")
+            self._annotate_stmt_list(stmt.body, f"{node_id}/body")
+            self._annotate_stmt_list(stmt.orelse, f"{node_id}/orelse")
+            return node_id
+
+        if isinstance(stmt, py_ast.Expr):
+            node_id = f"{path}/expr"
+            expr_id = self._annotate_expr(stmt.value, node_id)
+            if expr_id is not None:
+                setattr(stmt, SOURCE_NODE_ID_ATTR, expr_id)
+            return expr_id
+
+        for field_name, value in py_ast.iter_fields(stmt):
+            self._annotate_child_value(value, f"{path}/{field_name}")
+        return None
+
+    def _annotate_expr(self, expr: py_ast.AST | None, path: str) -> SourceNodeId | None:
+        if expr is None:
+            return None
+
+        node_id: SourceNodeId | None = None
+        if isinstance(expr, py_ast.Call):
+            detail = _call_name(expr.func)
+            node_id = f"{path}/call:{detail or 'call'}"
+            self._record(expr, node_id, "call", detail=detail)
+            self._annotate_expr(expr.func, f"{node_id}/func")
+            for index, arg in enumerate(expr.args):
+                self._annotate_expr(arg, f"{node_id}/arg:{index}")
+            for keyword in expr.keywords:
+                keyword_path = keyword.arg or "kw"
+                self._annotate_expr(keyword.value, f"{node_id}/kw:{keyword_path}")
+            return node_id
+
+        if isinstance(expr, py_ast.BinOp):
+            detail = type(expr.op).__name__
+            node_id = f"{path}/binop:{detail}"
+            self._record(expr, node_id, "arithmetic_expr", detail=detail)
+            self._annotate_expr(expr.left, f"{node_id}/left")
+            self._annotate_expr(expr.right, f"{node_id}/right")
+            return node_id
+
+        if isinstance(expr, py_ast.UnaryOp):
+            detail = type(expr.op).__name__
+            node_id = f"{path}/unaryop:{detail}"
+            self._record(expr, node_id, "arithmetic_expr", detail=detail)
+            self._annotate_expr(expr.operand, f"{node_id}/operand")
+            return node_id
+
+        if isinstance(expr, py_ast.BoolOp):
+            detail = type(expr.op).__name__
+            node_id = f"{path}/boolop:{detail}"
+            self._record(expr, node_id, "mask_expr", detail=detail)
+            for index, value in enumerate(expr.values):
+                self._annotate_expr(value, f"{node_id}/value:{index}")
+            return node_id
+
+        if isinstance(expr, py_ast.Compare):
+            detail = ":".join(type(op).__name__ for op in expr.ops)
+            node_id = f"{path}/compare:{detail}"
+            self._record(expr, node_id, "mask_expr", detail=detail)
+            self._annotate_expr(expr.left, f"{node_id}/left")
+            for index, comparator in enumerate(expr.comparators):
+                self._annotate_expr(comparator, f"{node_id}/comparator:{index}")
+            return node_id
+
+        if isinstance(expr, py_ast.IfExp):
+            node_id = f"{path}/ifexp"
+            self._record(expr, node_id, "conditional_expr")
+            self._annotate_expr(expr.test, f"{node_id}/test")
+            self._annotate_expr(expr.body, f"{node_id}/body")
+            self._annotate_expr(expr.orelse, f"{node_id}/orelse")
+            return node_id
+
+        for field_name, value in py_ast.iter_fields(expr):
+            self._annotate_child_value(value, f"{path}/{field_name}")
+        return None
+
+    def _annotate_child_value(self, value: Any, path: str) -> None:
+        if isinstance(value, py_ast.expr):
+            self._annotate_expr(value, path)
+        elif isinstance(value, py_ast.stmt):
+            self._annotate_stmt(value, path)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if isinstance(item, py_ast.expr):
+                    self._annotate_expr(item, f"{path}:{index}")
+                elif isinstance(item, py_ast.stmt):
+                    self._annotate_stmt(item, f"{path}:{index}")
+
+    def _record(
+        self,
+        node: py_ast.AST,
+        node_id: SourceNodeId,
+        kind: str,
+        name: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        setattr(node, SOURCE_NODE_ID_ATTR, node_id)
+        if isinstance(node, py_ast.expr):
+            setattr(node, SOURCE_EXPR_ID_ATTR, node_id)
+        self.source_map[node_id] = SourceNodeInfo(
+            node_id=node_id,
+            kind=kind,
+            function_name=self.function_name,
+            span=_span(self.path, node),
+            name=name,
+            detail=detail,
+        )
+
+
+class _SpliceRenderer(py_ast.NodeTransformer):
+    def __init__(self, patch: SynthesisPatch, entrypoint_name: str, function_name: str) -> None:
+        self.entrypoint_name = entrypoint_name
+        self.function_name = function_name
+        self.drop_node_ids = {
+            node_id
+            for splice in patch.splices
+            for node_id in splice.cut.dropped_node_ids
+        }
+        self.splices_after: dict[SourceNodeId, list[DeltaSplice]] = {}
+        self.splices_before: dict[SourceNodeId, list[DeltaSplice]] = {}
+        for splice in patch.splices:
+            producer_id = splice.cut.slot.producer_node_id
+            consumer_id = splice.cut.slot.consumer_node_id
+            if producer_id in self.drop_node_ids and consumer_id is not None:
+                self.splices_before.setdefault(consumer_id, []).append(splice)
+            else:
+                self.splices_after.setdefault(producer_id, []).append(splice)
+
+    def visit_Module(self, node: py_ast.Module):
+        node.body = self._visit_stmt_list(node.body)
+        return node
+
+    def visit_FunctionDef(self, node: py_ast.FunctionDef):
+        if node.name == self.entrypoint_name:
+            node.name = self.function_name
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.args = self.visit(node.args)
+        node.returns = self.visit(node.returns) if node.returns is not None else None
+        node.body = self._visit_stmt_list(node.body)
+        return node
+
+    def visit_AsyncFunctionDef(self, node: py_ast.AsyncFunctionDef):
+        if node.name == self.entrypoint_name:
+            node.name = self.function_name
+        node.decorator_list = [self.visit(item) for item in node.decorator_list]
+        node.args = self.visit(node.args)
+        node.returns = self.visit(node.returns) if node.returns is not None else None
+        node.body = self._visit_stmt_list(node.body)
+        return node
+
+    def visit_For(self, node: py_ast.For):
+        node.target = self.visit(node.target)
+        node.iter = self.visit(node.iter)
+        node.body = self._visit_stmt_list(node.body)
+        node.orelse = self._visit_stmt_list(node.orelse)
+        return node
+
+    def visit_While(self, node: py_ast.While):
+        node.test = self.visit(node.test)
+        node.body = self._visit_stmt_list(node.body)
+        node.orelse = self._visit_stmt_list(node.orelse)
+        return node
+
+    def visit_If(self, node: py_ast.If):
+        node.test = self.visit(node.test)
+        node.body = self._visit_stmt_list(node.body)
+        node.orelse = self._visit_stmt_list(node.orelse)
+        return node
+
+    def _visit_stmt_list(self, body: list[py_ast.stmt]) -> list[py_ast.stmt]:
+        new_body: list[py_ast.stmt] = []
+        for stmt in body:
+            node_id = get_source_node_id(stmt)
+            if node_id is not None:
+                new_body.extend(self._instantiate_splices(self.splices_before.get(node_id, ()), stmt))
+
+            if node_id not in self.drop_node_ids:
+                visited = self.visit(stmt)
+                if isinstance(visited, list):
+                    new_body.extend(visited)
+                elif visited is not None:
+                    new_body.append(visited)
+
+            if node_id is not None and node_id not in self.drop_node_ids:
+                new_body.extend(self._instantiate_splices(self.splices_after.get(node_id, ()), stmt))
+        return new_body
+
+    def _instantiate_splices(self, splices: list[DeltaSplice] | tuple[DeltaSplice, ...], anchor: py_ast.stmt):
+        statements: list[py_ast.stmt] = []
+        for splice in splices:
+            binder = _FragmentBindingApplier(splice.bindings)
+            for stmt in splice.fragment.statements:
+                instantiated = binder.visit(copy.deepcopy(stmt))
+                statements.append(py_ast.copy_location(instantiated, anchor))
+        return statements
+
+
+class _FragmentBindingApplier(py_ast.NodeTransformer):
+    def __init__(self, bindings: dict[str, py_ast.expr]) -> None:
+        self.bindings = bindings
+
+    def visit_Name(self, node: py_ast.Name):
+        if node.id not in self.bindings:
+            return node
+        replacement = copy.deepcopy(self.bindings[node.id])
+        if isinstance(replacement, py_ast.Name):
+            replacement.ctx = copy.deepcopy(node.ctx)
+        return py_ast.copy_location(replacement, node)
+
+
+def _top_level_functions(module_ast: py_ast.Module) -> dict[str, py_ast.FunctionDef | py_ast.AsyncFunctionDef]:
+    return {
+        node.name: node
+        for node in module_ast.body
+        if isinstance(node, (py_ast.FunctionDef, py_ast.AsyncFunctionDef))
+    }
+
+
+def _is_triton_jit_function(node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> bool:
+    return any(_decorator_name(decorator) in {"triton.jit", "jit"} for decorator in node.decorator_list)
+
+
+def _decorator_name(node: py_ast.AST) -> str | None:
+    if isinstance(node, py_ast.Call):
+        return _decorator_name(node.func)
+    return _call_name(node)
+
+
+def _launched_kernel_names(
+    entrypoint: py_ast.FunctionDef | py_ast.AsyncFunctionDef | None,
+    kernel_names: set[str],
+) -> set[str]:
+    if entrypoint is None:
+        return set()
+    launched: set[str] = set()
+    for node in py_ast.walk(entrypoint):
+        if not isinstance(node, py_ast.Call):
+            continue
+        name = _launch_target_name(node.func)
+        if name in kernel_names:
+            launched.add(name)
+    return launched
+
+
+def _launch_target_name(node: py_ast.AST) -> str | None:
+    if isinstance(node, py_ast.Subscript):
+        return _launch_target_name(node.value)
+    if isinstance(node, py_ast.Name):
+        return node.id
+    return None
+
+
+def _assign_target_name(node: py_ast.AST) -> str | None:
+    return node.id if isinstance(node, py_ast.Name) else None
+
+
+def _target_debug(node: py_ast.AST) -> str:
+    if isinstance(node, py_ast.Name):
+        return node.id
+    try:
+        return py_ast.unparse(node)
+    except Exception:  # noqa: BLE001 - debug fallback only.
+        return type(node).__name__
+
+
+def _call_name(node: py_ast.AST) -> str | None:
+    if isinstance(node, py_ast.Name):
+        return node.id
+    if isinstance(node, py_ast.Attribute):
+        parent = _call_name(node.value)
+        return f"{parent}.{node.attr}" if parent else node.attr
+    if isinstance(node, py_ast.Subscript):
+        return _call_name(node.value)
+    return None
+
+
+def _span(path: Path, node: py_ast.AST) -> SourceSpan:
+    return SourceSpan(
+        path=path,
+        line=getattr(node, "lineno", None),
+        column=getattr(node, "col_offset", None),
+        end_line=getattr(node, "end_lineno", None),
+        end_column=getattr(node, "end_col_offset", None),
+    )

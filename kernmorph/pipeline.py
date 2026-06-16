@@ -15,8 +15,9 @@ from kernmorph.fx_values import FxValueCapture, FxValueSnapshot, capture_fx_valu
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
 from kernmorph.inductor_bridge import InductorBridgeError, compile_fx_with_inductor_loop_body
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES, read_method_inputs
+from kernmorph.source_ir import SourceNodeInfo, SourceProgram
 from kernmorph.source_runtime import SourceRuntimeCaptureResult, capture_source_triton_values_for_task
-from kernmorph.synthesis import SynthesisInputs, summarize_source, synthesize_candidate_for_task
+from kernmorph.synthesis import UnsupportedSynthesisError, SynthesisInputs, summarize_source, synthesize_candidate_for_task
 
 
 class SynthesisUnavailableError(RuntimeError):
@@ -55,7 +56,11 @@ class KernMorph:
         candidate_path = task_output_dir / "candidate.py"
 
         pipeline, synthesis_inputs = self._collect_pipeline_state(task_dir)
-        synthesis = synthesize_candidate_for_task(synthesis_inputs, function_name=function_name)
+        try:
+            synthesis = synthesize_candidate_for_task(synthesis_inputs, function_name=function_name)
+        except UnsupportedSynthesisError as exc:
+            pipeline["synthesis"] = {"status": "unsupported", "reason": str(exc)}
+            raise SynthesisUnavailableError(f"synthesis unsupported: {exc}", pipeline) from exc
         pipeline["synthesis"] = synthesis.summary()
         if synthesis.candidate_source is None:
             reason = synthesis.reason or synthesis.status
@@ -132,8 +137,7 @@ class PipelineEvidence:
     """Debuggable pipeline state collected before synthesis."""
 
     task_dir: Path
-    source_path: Path
-    source_text: str
+    source_program: SourceProgram
     example_inputs: tuple[Any, ...]
     graphs: TaskFxGraphs
     overlay: OverlayGraph
@@ -148,7 +152,7 @@ class PipelineEvidence:
     def summary(self) -> dict:
         return {
             "graph_delta": _overlay_summary(self.overlay),
-            "source": summarize_source(self.source_path, self.source_text),
+            "source": summarize_source(self.source_program),
             "delta_regions": [region.summary() for region in self.regions],
             "graph_value_capture": self.source_fx_values.summary(),
             "target_graph_value_capture": self.target_fx_values.summary(),
@@ -161,25 +165,18 @@ class PipelineEvidence:
         return format_pipeline_evidence(self, max_matches, max_lowerings)
 
 
-def collect_synthesis_inputs_for_task(
-    task_dir: Path,
-    compile_inductor: bool = True,
-) -> SynthesisInputs:
+def collect_synthesis_inputs_for_task(task_dir: Path) -> SynthesisInputs:
     """Collect only the inputs needed by the source mutation stage."""
-    return collect_pipeline_evidence_for_task(task_dir, compile_inductor=compile_inductor).synthesis_inputs
+    return collect_pipeline_evidence_for_task(task_dir).synthesis_inputs
 
 
-def collect_pipeline_evidence_for_task(
-    task_dir: Path,
-    compile_inductor: bool = True,
-) -> PipelineEvidence:
+def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
     """Collect the method witness plus graph/debug evidence for reporting."""
     task_dir = Path(task_dir).resolve()
 
     # One sample run drives all later evidence: FX values, source runtime values,
     # and any concrete inputs needed to lower isolated delta subgraphs.
     example_inputs = make_example_inputs(task_dir)
-    source_path, source_text = _read_source(task_dir)
     graphs = export_task_graphs(task_dir, example_inputs=example_inputs)
     overlay = diff_fx_graphs(graphs.source_graph_module, graphs.target_graph_module)
     regions = tuple(find_replacement_regions(overlay))
@@ -187,6 +184,7 @@ def collect_pipeline_evidence_for_task(
     source_fx_values = capture_fx_values(graphs.source_graph_module, example_inputs)
     target_fx_values = capture_fx_values(graphs.target_graph_module, example_inputs)
     source_runtime = capture_source_triton_values_for_task(task_dir, example_inputs)
+    source_program = source_runtime.source_program
     correspondence = infer_execution_correspondence(source_fx_values, source_runtime.capture)
 
     lowerings = tuple(
@@ -194,14 +192,12 @@ def collect_pipeline_evidence_for_task(
             graphs.target_graph_module,
             region,
             target_fx_values,
-            compile_inductor=compile_inductor,
         )
         for region in regions
     )
     synthesis_inputs = SynthesisInputs(
         task_dir=task_dir,
-        source_path=source_path,
-        source_text=source_text,
+        source_program=source_program,
         example_inputs=example_inputs,
         source_runtime=source_runtime,
         correspondence=correspondence,
@@ -209,8 +205,7 @@ def collect_pipeline_evidence_for_task(
     )
     return PipelineEvidence(
         task_dir=task_dir,
-        source_path=source_path,
-        source_text=source_text,
+        source_program=source_program,
         example_inputs=example_inputs,
         graphs=graphs,
         overlay=overlay,
@@ -279,12 +274,14 @@ def format_pipeline_evidence(
     if not evidence.correspondence.matches:
         lines.append("  (none)")
     for index, match in enumerate(evidence.correspondence.matches[:max_matches]):
-        location = _format_location(match.triton_fn, match.triton_line)
+        source_info = evidence.source_program.source_map.get(match.source_node_id)
+        source_name = match.debug.get("source_name") or _source_info_name(source_info)
+        location = _format_source_info(source_info, match.debug)
         loop = _format_loop_vars(match.loop_vars)
         program_id = "-" if match.program_id is None else str(tuple(match.program_id))
         lines.append(
-            f"  [{index}] {match.fx_name} -> {match.triton_name} "
-            f"@ {location} kind={match.match_kind} err={match.error:.4g} "
+            f"  [{index}] {match.fx_node_id} -> {match.source_node_id} "
+            f"name={source_name or '-'} @ {location} kind={match.match_kind} err={match.value_error:.4g} "
             f"pid={program_id} loop={loop}"
         )
     if len(evidence.correspondence.matches) > max_matches:
@@ -301,29 +298,14 @@ def format_pipeline_evidence(
     return "\n".join(lines) + "\n"
 
 
-def _read_source(task_dir: Path) -> tuple[Path, str]:
-    path = Path(task_dir).resolve() / "source.py"
-    return path, path.read_text(encoding="utf-8")
-
-
 def _lower_delta_region(
     target_graph_module,
     region: DeltaRegion,
     target_fx_values: FxValueCapture,
-    compile_inductor: bool,
 ) -> DeltaLowering:
-    compile_device = torch.device("cuda") if compile_inductor and torch.cuda.is_available() else None
+    compile_device = torch.device("cuda") if torch.cuda.is_available() else None
     subgraph = build_delta_subgraph(target_graph_module, region, compile_device=compile_device)
     placeholder_inputs = _placeholder_inputs(subgraph, target_fx_values, compile_device)
-
-    if not compile_inductor:
-        return DeltaLowering(
-            region=region,
-            subgraph=subgraph,
-            placeholder_inputs=placeholder_inputs,
-            status="skipped",
-            reason="Inductor lowering was not requested",
-        )
 
     if not torch.cuda.is_available():
         return DeltaLowering(
@@ -331,7 +313,7 @@ def _lower_delta_region(
             subgraph=subgraph,
             placeholder_inputs=placeholder_inputs,
             status="unavailable",
-            reason="CUDA is required for Inductor Triton codegen",
+            reason="CUDA is required for Inductor LoopBody lowering",
         )
 
     try:
@@ -415,9 +397,18 @@ def _format_value_brief(value: Any) -> str:
     return repr(value)
 
 
-def _format_location(fn_name: str | None, line: int | None) -> str:
-    fn = fn_name or "?"
-    return f"{fn}:{line}" if line is not None else fn
+def _format_source_info(source_info: SourceNodeInfo | None, debug: dict[str, Any]) -> str:
+    if source_info is not None:
+        return source_info.span.display()
+    source_fn = debug.get("source_fn") or "?"
+    source_line = debug.get("source_line")
+    return f"{source_fn}:{source_line}" if source_line is not None else str(source_fn)
+
+
+def _source_info_name(source_info: SourceNodeInfo | None) -> str | None:
+    if source_info is None:
+        return None
+    return source_info.name
 
 
 def _format_loop_vars(loop_vars: dict[str, Any]) -> str:

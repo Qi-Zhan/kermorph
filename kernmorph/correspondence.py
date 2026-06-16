@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from kernmorph.fx_values import FxValueCapture
+from kernmorph.source_ir import SourceNodeId
 from kernmorph.triton.values import ValueCapture
 
 
@@ -14,28 +15,23 @@ MAX_MATCH_ERROR = 0.05
 
 
 @dataclass(frozen=True)
-class CorrespondenceMatch:
-    """A value-based candidate match between an FX node and a Triton variable."""
+class ExecutionMatch:
+    """Runtime evidence that an FX node value corresponds to a source AST node."""
 
-    fx_name: str
-    triton_name: str
-    fx_fn: str | None
-    triton_fn: str | None
-    fx_line: int | None
-    triton_line: int | None
-    # Program instance and loop locals identify the exact source tile/value.
+    fx_node_id: str
+    source_node_id: SourceNodeId
+    value_error: float
+    match_kind: str
     program_id: tuple[int, int, int] | None
     loop_vars: dict[str, Any]
-    # exact/squeezed/tile; not semantic proof, only numeric evidence.
-    match_kind: str
-    error: float
+    debug: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class ExecutionCorrespondence:
-    """Collection of runtime evidence linking graph values to source variables."""
+    """Collection of runtime evidence linking graph values to source AST nodes."""
 
-    matches: list[CorrespondenceMatch] = field(default_factory=list)
+    matches: list[ExecutionMatch] = field(default_factory=list)
 
     def summary(self) -> dict:
         kinds = Counter(match.match_kind for match in self.matches)
@@ -45,14 +41,13 @@ class ExecutionCorrespondence:
             "kinds": dict(sorted(kinds.items())),
             "pairs": [
                 {
-                    "fx": match.fx_name,
-                    "triton": match.triton_name,
-                    "triton_fn": match.triton_fn,
-                    "triton_line": match.triton_line,
+                    "fx_node_id": match.fx_node_id,
+                    "source_node_id": match.source_node_id,
                     "kind": match.match_kind,
-                    "error": float(match.error),
+                    "value_error": float(match.value_error),
                     "program_id": list(match.program_id) if match.program_id is not None else None,
                     "loop_vars": _interesting_loop_vars(match.loop_vars),
+                    "debug": dict(match.debug),
                 }
                 for match in self.matches
             ],
@@ -63,15 +58,20 @@ def infer_execution_correspondence(
     fx_values: FxValueCapture,
     triton_values: ValueCapture,
 ) -> ExecutionCorrespondence:
-    """Greedily match FX values to copied Triton runtime values by numeric equality."""
-    matches: list[CorrespondenceMatch] = []
+    """Greedily match FX values to source AST nodes by numeric equality."""
+    matches: list[ExecutionMatch] = []
     used_triton_ids: set[int] = set()
 
     for fx_snapshot in fx_values.snapshots:
-        best: tuple[float, int, int, CorrespondenceMatch] | None = None
+        best: tuple[float, int, int, ExecutionMatch] | None = None
         for index, triton_snapshot in enumerate(triton_values.snapshots):
             if index in used_triton_ids:
                 continue
+            if triton_snapshot.source_node_id is None:
+                raise ValueError(
+                    f"Triton snapshot {triton_snapshot.name!r} in {triton_snapshot.fn_name!r} "
+                    "does not carry source_node_id"
+                )
             kind, error = _match_snapshot_pair(fx_snapshot.value, triton_snapshot.value)
             if kind is None or error > MAX_MATCH_ERROR:
                 continue
@@ -80,17 +80,21 @@ def infer_execution_correspondence(
                 score,
                 -_rank_shape_distance(fx_snapshot.shape, triton_snapshot.shape),
                 -index,
-                CorrespondenceMatch(
-                    fx_name=fx_snapshot.node_name,
-                    triton_name=triton_snapshot.name,
-                    fx_fn=None,
-                    triton_fn=triton_snapshot.fn_name,
-                    fx_line=None,
-                    triton_line=triton_snapshot.line,
+                ExecutionMatch(
+                    fx_node_id=fx_snapshot.node_name,
+                    source_node_id=triton_snapshot.source_node_id,
+                    value_error=float(error),
+                    match_kind=kind,
                     program_id=triton_snapshot.program_id,
                     loop_vars=dict(triton_snapshot.loop_vars),
-                    match_kind=kind,
-                    error=float(error),
+                    debug={
+                        "source_name": triton_snapshot.assigned_name or triton_snapshot.name,
+                        "source_fn": triton_snapshot.fn_name,
+                        "source_line": triton_snapshot.line,
+                        "source_expr_id": triton_snapshot.source_expr_id,
+                        "shape": list(triton_snapshot.shape),
+                        "dtype": triton_snapshot.dtype,
+                    },
                 ),
             )
             if best is None or candidate > best:
