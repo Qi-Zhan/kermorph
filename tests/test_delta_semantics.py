@@ -18,6 +18,79 @@ def test_compile_loop_body_delta_preserves_generic_expression_tree():
     assert delta.value.args[2].args[0] == "arg0_1"
 
 
+def test_compile_loop_body_delta_accepts_inductor_bitwise_boolean_ops():
+    p0 = InductorExpr("index", ("p0",))
+    p1 = InductorExpr("index", ("p1",))
+    left = InductorExpr("le", (p0, p1))
+    right = InductorExpr("lt", (p1, InductorExpr("constant", (4,))))
+    loop_body = InductorLoopBody(
+        var_ranges={"p0": "8", "p1": "8"},
+        index_defs={"index0": "p0", "index1": "p1"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("8*p0 + p1",)),
+        store_value=InductorExpr(
+            "where",
+            (
+                InductorExpr("bitwise_or", (InductorExpr("bitwise_and", (left, right)), left)),
+                InductorExpr("load", ("arg0_1", InductorExpr("index", ("8*p0 + p1",)))),
+                InductorExpr("constant", (float("-inf"),)),
+            ),
+        ),
+    )
+
+    delta = compile_loop_body_delta(loop_body)
+
+    assert delta.value.op == "where"
+    assert delta.value.args[0].op == "bitwise_or"
+    assert delta.value.args[0].args[0].op == "bitwise_and"
+
+
+def test_compile_loop_body_delta_parses_composite_index_expressions():
+    loop_body = InductorLoopBody(
+        var_ranges={"p0": "8", "p1": "8"},
+        index_defs={"index0": "p0", "index1": "p1"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("8*p0 + p1",)),
+        store_value=InductorExpr(
+            "lt",
+            (
+                InductorExpr("index", ("p0 - p1",)),
+                InductorExpr("constant", (4,)),
+            ),
+        ),
+    )
+
+    delta = compile_loop_body_delta(loop_body)
+
+    assert delta.value.op == "lt"
+    assert delta.value.args[0].op == "sub"
+    assert delta.value.args[0].args[0].op == "index"
+    assert delta.value.args[0].args[0].args == ("p0",)
+    assert delta.value.args[0].args[1].op == "index"
+    assert delta.value.args[0].args[1].args == ("p1",)
+
+
+def test_compile_loop_body_delta_accepts_unary_math_ops():
+    for op in ("tanh", "sigmoid", "exp", "relu"):
+        loop_body = InductorLoopBody(
+            var_ranges={"p0": "8"},
+            index_defs={"index0": "p0"},
+            store_buffer="buf0",
+            store_index=InductorExpr("index", ("p0",)),
+            store_value=InductorExpr(
+                op,
+                (
+                    InductorExpr("mul", (InductorExpr("load", ("arg0_1", InductorExpr("index", ("p0",)))), InductorExpr("constant", (0.5,)))),
+                ),
+            ),
+        )
+
+        delta = compile_loop_body_delta(loop_body)
+
+        assert delta.value.op == op
+        assert delta.value.args[0].op == "mul"
+
+
 def test_compile_loop_body_delta_raises_for_unimplemented_op():
     loop_body = InductorLoopBody(
         var_ranges={"p0": "4"},

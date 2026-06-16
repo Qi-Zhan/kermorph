@@ -770,6 +770,12 @@ def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) 
     if expr.op == "logical_not" and len(expr.args) == 1:
         return ast.UnaryOp(op=ast.Invert(), operand=_delta_expr_to_ast(expr.args[0], bindings))
 
+    if expr.op == "neg" and len(expr.args) == 1:
+        return ast.UnaryOp(op=ast.USub(), operand=_delta_expr_to_ast(expr.args[0], bindings))
+
+    if expr.op in {"tanh", "sigmoid", "exp", "relu"} and len(expr.args) == 1:
+        return _unary_math_expr_to_ast(expr.op, _delta_expr_to_ast(expr.args[0], bindings))
+
     if expr.op in {"le", "lt", "ge", "gt", "eq"} and len(expr.args) == 2:
         return ast.Compare(
             left=_delta_expr_to_ast(expr.args[0], bindings),
@@ -777,7 +783,11 @@ def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) 
             comparators=[_delta_expr_to_ast(expr.args[1], bindings)],
         )
 
-    if expr.op in {"logical_and", "logical_or", "add", "sub", "mul", "truediv"} and len(expr.args) == 2:
+    if (
+        expr.op
+        in {"logical_and", "logical_or", "bitwise_and", "bitwise_or", "add", "sub", "mul", "truediv", "floordiv", "mod"}
+        and len(expr.args) == 2
+    ):
         return ast.BinOp(
             left=_delta_expr_to_ast(expr.args[0], bindings),
             op=_binary_operator(expr.op),
@@ -869,12 +879,33 @@ def _binary_operator(op: str) -> ast.operator:
     mapping: dict[str, ast.operator] = {
         "logical_and": ast.BitAnd(),
         "logical_or": ast.BitOr(),
+        "bitwise_and": ast.BitAnd(),
+        "bitwise_or": ast.BitOr(),
         "add": ast.Add(),
         "sub": ast.Sub(),
         "mul": ast.Mult(),
         "truediv": ast.Div(),
+        "floordiv": ast.FloorDiv(),
+        "mod": ast.Mod(),
     }
     return mapping[op]
+
+
+def _unary_math_expr_to_ast(op: str, operand: ast.expr) -> ast.expr:
+    if op == "tanh":
+        doubled = ast.BinOp(left=ast.Constant(value=2.0), op=ast.Mult(), right=copy.deepcopy(operand))
+        return ast.BinOp(
+            left=ast.BinOp(
+                left=ast.Constant(value=2.0),
+                op=ast.Mult(),
+                right=ast.Call(func=_parse_expr("tl.sigmoid"), args=[doubled], keywords=[]),
+            ),
+            op=ast.Sub(),
+            right=ast.Constant(value=1.0),
+        )
+    if op == "relu":
+        return ast.Call(func=_parse_expr("tl.maximum"), args=[operand, ast.Constant(value=0.0)], keywords=[])
+    return ast.Call(func=_parse_expr(f"tl.{op}"), args=[operand], keywords=[])
 
 
 def _literal_expr(value: object) -> ast.expr:

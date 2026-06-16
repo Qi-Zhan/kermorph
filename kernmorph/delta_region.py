@@ -87,7 +87,9 @@ class DeltaLowering:
 def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
     """Find target-only subgraphs inserted between matched source anchors."""
     target_only = {node.target for node in overlay.nodes_with("target") if node.target is not None}
+    source_only = {node.source for node in overlay.nodes_with("source") if node.source is not None}
     regions: list[DeltaRegion] = []
+    seen: set[tuple[str, str, str, str, str]] = set()
 
     for source_anchor, target_anchor in overlay.matches.items():
         for source_consumer in overlay.source.successors(source_anchor):
@@ -105,18 +107,92 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
             for target_output in outputs:
                 target_nodes = _collect_target_region_nodes(overlay, target_anchor, target_output, target_only)
                 if target_nodes:
-                    regions.append(
-                        DeltaRegion(
-                            source_anchor=source_anchor,
-                            target_anchor=target_anchor,
-                            source_consumer=source_consumer,
-                            target_consumer=target_consumer,
-                            target_output=target_output,
-                            target_nodes=tuple(target_nodes),
-                        )
+                    _append_region(
+                        regions,
+                        seen,
+                        source_anchor,
+                        target_anchor,
+                        source_consumer,
+                        target_consumer,
+                        target_output,
+                        tuple(target_nodes),
+                    )
+
+        for source_consumer, target_consumer in _replacement_join_candidates(overlay, source_anchor, source_only):
+            outputs = [
+                predecessor
+                for predecessor in overlay.target.predecessors(target_consumer)
+                if predecessor in target_only and overlay.target.reaches(target_anchor, predecessor)
+            ]
+            for target_output in outputs:
+                target_nodes = _collect_target_region_nodes(overlay, target_anchor, target_output, target_only)
+                if target_nodes:
+                    _append_region(
+                        regions,
+                        seen,
+                        source_anchor,
+                        target_anchor,
+                        source_consumer,
+                        target_consumer,
+                        target_output,
+                        tuple(target_nodes),
                     )
 
     return regions
+
+
+def _append_region(
+    regions: list[DeltaRegion],
+    seen: set[tuple[str, str, str, str, str]],
+    source_anchor: str,
+    target_anchor: str,
+    source_consumer: str,
+    target_consumer: str,
+    target_output: str,
+    target_nodes: tuple[str, ...],
+) -> None:
+    key = (source_anchor, target_anchor, source_consumer, target_consumer, target_output)
+    if key in seen:
+        return
+    seen.add(key)
+    regions.append(
+        DeltaRegion(
+            source_anchor=source_anchor,
+            target_anchor=target_anchor,
+            source_consumer=source_consumer,
+            target_consumer=target_consumer,
+            target_output=target_output,
+            target_nodes=target_nodes,
+        )
+    )
+
+
+def _replacement_join_candidates(
+    overlay: OverlayGraph,
+    source_anchor: str,
+    source_only: set[str],
+) -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    queue: list[tuple[str, bool]] = [(successor, False) for successor in overlay.source.successors(source_anchor)]
+    visited: set[tuple[str, bool]] = set()
+    while queue:
+        node_name, crossed_source_only = queue.pop(0)
+        state = (node_name, crossed_source_only)
+        if state in visited:
+            continue
+        visited.add(state)
+
+        target_match = overlay.matches.get(node_name)
+        if target_match is not None:
+            if crossed_source_only:
+                candidates.append((node_name, target_match))
+            continue
+
+        if node_name not in source_only:
+            continue
+        for successor in overlay.source.successors(node_name):
+            queue.append((successor, True))
+    return candidates
 
 
 def build_delta_subgraph(

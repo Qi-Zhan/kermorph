@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast as py_ast
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,7 +57,7 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
     if value.op == "index":
         if len(value.args) != 1:
             raise UnsupportedDeltaSemanticsError(f"index expects 1 arg, got {len(value.args)}")
-        return DeltaExpr("index", (str(value.args[0]),))
+        return _compile_index_expr(str(value.args[0]))
 
     if value.op == "constant":
         if len(value.args) != 1:
@@ -71,6 +72,10 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
     supported_arities = {
         "where": 3,
         "logical_not": 1,
+        "tanh": 1,
+        "sigmoid": 1,
+        "exp": 1,
+        "relu": 1,
         "le": 2,
         "lt": 2,
         "ge": 2,
@@ -82,6 +87,8 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
         "truediv": 2,
         "logical_and": 2,
         "logical_or": 2,
+        "bitwise_and": 2,
+        "bitwise_or": 2,
     }
     arity = supported_arities.get(value.op)
     if arity is None:
@@ -89,6 +96,44 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
     if len(value.args) != arity:
         raise UnsupportedDeltaSemanticsError(f"{value.op} expects {arity} args, got {len(value.args)}")
     return DeltaExpr(value.op, tuple(_compile_value(arg) for arg in value.args))
+
+
+def _compile_index_expr(source: str) -> DeltaExpr | Any:
+    try:
+        parsed = py_ast.parse(source, mode="eval").body
+    except SyntaxError as exc:
+        raise UnsupportedDeltaSemanticsError(f"unsupported Inductor index expression syntax: {source!r}") from exc
+    return _compile_index_ast(parsed)
+
+
+def _compile_index_ast(node: py_ast.AST) -> DeltaExpr | Any:
+    if isinstance(node, py_ast.Name):
+        return DeltaExpr("index", (node.id,))
+    if isinstance(node, py_ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, py_ast.UnaryOp) and isinstance(node.op, py_ast.USub):
+        operand = _compile_index_ast(node.operand)
+        if isinstance(operand, (int, float)):
+            return -operand
+        return DeltaExpr("neg", (operand,))
+    if isinstance(node, py_ast.BinOp):
+        op = _index_binary_op(node.op)
+        return DeltaExpr(op, (_compile_index_ast(node.left), _compile_index_ast(node.right)))
+    raise UnsupportedDeltaSemanticsError(f"unsupported Inductor index expression node: {py_ast.dump(node)}")
+
+
+def _index_binary_op(op: py_ast.operator) -> str:
+    mapping: dict[type[py_ast.operator], str] = {
+        py_ast.Add: "add",
+        py_ast.Sub: "sub",
+        py_ast.Mult: "mul",
+        py_ast.FloorDiv: "floordiv",
+        py_ast.Mod: "mod",
+    }
+    result = mapping.get(type(op))
+    if result is None:
+        raise UnsupportedDeltaSemanticsError(f"unsupported Inductor index binary op: {type(op).__name__}")
+    return result
 
 
 def _summary_value(value: Any) -> Any:
