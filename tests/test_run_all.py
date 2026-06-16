@@ -41,3 +41,84 @@ def test_run_all_reports_missing_default_candidate(tmp_path):
     assert record["candidate"] == "generated.kernmorph.baseline.candidate:generated_kernel"
     assert record["candidate_path"] == "generated/kernmorph/baseline/candidate.py"
     assert output.read_text(encoding="utf-8").strip() == result.stdout.strip()
+
+
+def test_run_all_benchmark_writes_missing_records_and_table(tmp_path):
+    json_output = tmp_path / "benchmark.jsonl"
+    table_output = tmp_path / "benchmark.md"
+    candidate_root = tmp_path / "missing-candidates"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "benchmarks" / "runners" / "run_all.py"),
+            "--mode",
+            "benchmark",
+            "--tasks",
+            "causal",
+            "relu_attention",
+            "--models",
+            "llama2_7b",
+            "--seq-lens",
+            "128",
+            "--dtype",
+            "fp16",
+            "--device",
+            "cuda",
+            "--candidate-root",
+            str(candidate_root),
+            "--output",
+            str(json_output),
+            "--table-output",
+            str(table_output),
+        ],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0
+    records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 2
+    assert {record["status"] for record in records} == {"missing"}
+    assert records[0]["task"] == "causal"
+    assert records[1]["task"] == "relu_attention"
+    table = table_output.read_text(encoding="utf-8")
+    assert "| status" in table
+    assert "missing generated candidate" in table
+    assert all(str(candidate_root) in record["candidate_path"] for record in records)
+
+
+def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
+    json_output = tmp_path / "all-seq.jsonl"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "benchmarks" / "runners" / "run_all.py"),
+            "--mode",
+            "benchmark",
+            "--tasks",
+            "baseline",
+            "--models",
+            "llama2_7b",
+            "--seq-lens",
+            "all",
+            "--dtype",
+            "fp16",
+            "--device",
+            "cuda",
+            "--candidate-root",
+            str(tmp_path / "missing-candidates"),
+            "--output",
+            str(json_output),
+        ],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 0
+    records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
+    assert [record["seq_len"] for record in records] == [1024, 2048, 4096, 8192]
+    assert {record["status"] for record in records} == {"missing"}
