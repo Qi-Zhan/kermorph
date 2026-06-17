@@ -11,7 +11,7 @@ import torch
 import kernmorph.synthesis as synthesis
 from kernmorph.correspondence import ExecutionCorrespondence, ExecutionMatch
 from kernmorph.delta_region import DeltaLowering, DeltaRegion
-from kernmorph.inductor_bridge import InductorExpr, InductorLoopBody
+from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody
 from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
@@ -266,10 +266,13 @@ import triton.language as tl
 
 
 @triton.jit
-def _kernel(q, k, offs_m, offs_n, start_n):
+def _kernel(q, k, start_m, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    row_offsets = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offsets = tl.arange(0, BLOCK_N)
     acc = tl.zeros([8, 16], dtype=tl.float32)
-    qk = tl.dot(q, k)
-    m_ij = tl.max(qk, 1)
+    for block_start in tl.range(0, 64, BLOCK_N):
+        qk = tl.dot(q, k)
+        m_ij = tl.max(qk, 1)
     return m_ij
 
 
@@ -289,17 +292,27 @@ def run_kernmorph_source(q, k, params):
         for node_id, info in source_program.source_map.items()
         if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "acc"
     )
+    row_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "row_offsets"
+    )
+    col_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "col_offsets"
+    )
     capture = ValueCapture(
         snapshots=[
-            _snapshot("offs_m", None, "_kernel", (8,)),
-            _snapshot("offs_n", None, "_kernel", (8,)),
+            _snapshot("row_offsets", row_offsets_id, "_kernel", (8,)),
+            _snapshot("col_offsets", col_offsets_id, "_kernel", (8,)),
             _snapshot("acc", acc_id, "_kernel", (8, 16)),
             _snapshot(
                 "qk",
                 qk_id,
                 "_kernel",
                 (8, 8),
-                loop_vars={"start_n": 0, "BLOCK_M": 8, "BLOCK_N": 8},
+                loop_vars={"block_start": 0, "BLOCK_M": 8, "BLOCK_N": 8},
             ),
         ]
     )
@@ -330,7 +343,7 @@ def run_kernmorph_source(q, k, params):
     ]
 
     assert any(
-        "_kernmorph_delta_0(qk, offs_m[:, None], start_n + offs_n[None, :])" in rendered
+        "_kernmorph_delta_0(qk, row_offsets[:, None], block_start + col_offsets[None, :])" in rendered
         for rendered in rendered_candidates
     )
 
@@ -377,6 +390,141 @@ def run_kernmorph_source(q, k, params):
     )
 
     assert "qk = _kernmorph_delta_0(qk)" in rendered
+
+
+def test_replacement_can_bind_source_expression_slot(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(q, k, v, scale):
+    qk = tl.dot(q, k)
+    tmp = qk * scale
+    p = tl.math.exp2(tmp)
+    acc = tl.dot(p, v)
+    return acc
+
+
+def run_kernmorph_source(q, k, v, params):
+    return q
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    qk_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "qk"
+    )
+    capture = ValueCapture(snapshots=[_snapshot("qk", qk_id, "_kernel", (8, 8))])
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(),
+        delta_lowerings=(_replacement_add_one_delta_lowering(),),
+    )
+
+    rendered = render_candidate_source(
+        source_program,
+        synthesize_patch(inputs, function_name="generated_kernel"),
+        function_name="generated_kernel",
+    )
+
+    assert "p = _kernmorph_delta_0(qk * scale)" in rendered
+    assert "tmp = qk * scale" not in rendered
+    assert "p = tl.math.exp2(tmp)" not in rendered
+
+
+def test_output_tail_splice_binds_source_value_and_external_tensor_load(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(a, out, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    c_ptrs = out + offs_cm[:, None] * BLOCK_N + offs_cn[None, :]
+    c = accumulator.to(tl.float16)
+    tl.store(c_ptrs, c)
+
+
+def run_kernmorph_source(a, bias, params):
+    out = torch.empty((16, 16), device=a.device, dtype=a.dtype)
+    _kernel[(1, 1)](a, out, BLOCK_M=16, BLOCK_N=16)
+    return out
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    accumulator_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "accumulator"
+    )
+    offs_cm_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "offs_cm"
+    )
+    offs_cn_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "offs_cn"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("accumulator", accumulator_id, "_kernel", (16, 16)),
+            _snapshot("offs_cm", offs_cm_id, "_kernel", (16,)),
+            _snapshot("offs_cn", offs_cn_id, "_kernel", (16,)),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(torch.empty(16, 16), torch.empty(16), {}),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="matmul",
+                    source_node_id=accumulator_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "accumulator"},
+                )
+            ]
+        ),
+        delta_lowerings=(_output_tail_delta_lowering(),),
+    )
+
+    rendered_candidates = [
+        render_candidate_source(source_program, patch, function_name="generated_kernel")
+        for patch in enumerate_synthesis_patches(inputs, function_name="generated_kernel")
+    ]
+
+    assert any(
+        "def _kernel(a, out, bias, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):" in rendered
+        and "_kernel[1, 1](a, out, bias, BLOCK_M=16, BLOCK_N=16)" in rendered
+        and "c = _kernmorph_delta_0(accumulator, tl.load(bias + offs_cn[None, :]))" in rendered
+        and rendered.index("c = _kernmorph_delta_0") < rendered.index("tl.store(c_ptrs, c)")
+        for rendered in rendered_candidates
+    )
 
 
 def test_verifier_uses_source_output_dtype_for_tolerance(tmp_path):
@@ -522,6 +670,88 @@ def _add_one_delta_lowering() -> DeltaLowering:
         subgraph=SimpleNamespace(placeholders=("anchor",), output="add"),
         loop_body=_add_one_loop_body(),
         status="available",
+    )
+
+
+def _replacement_add_one_delta_lowering() -> DeltaLowering:
+    return DeltaLowering(
+        region=DeltaRegion(
+            kind="replacement",
+            source_anchor="anchor",
+            target_anchor="anchor",
+            source_consumer="consumer",
+            target_consumer="consumer",
+            target_output="add",
+            target_consumer_role="arg:0",
+            target_consumer_op="aten::matmul",
+            target_nodes=("add",),
+        ),
+        subgraph=SimpleNamespace(placeholders=("anchor",), output="add"),
+        loop_body=_add_one_no_index_loop_body(),
+        status="available",
+    )
+
+
+def _output_tail_delta_lowering() -> DeltaLowering:
+    return DeltaLowering(
+        region=DeltaRegion(
+            kind="output",
+            source_anchor="matmul",
+            target_anchor="matmul",
+            source_consumer="output",
+            target_consumer="output",
+            target_output="add",
+            target_consumer_role="arg:0",
+            target_consumer_op="output",
+            target_nodes=("mul", "add"),
+        ),
+        subgraph=SimpleNamespace(placeholders=("matmul", "tensor_args_1"), output="add"),
+        loop_body=_output_tail_loop_body(),
+        status="available",
+    )
+
+
+def _add_one_no_index_loop_body() -> InductorLoopBody:
+    value = InductorExpr(
+        "add",
+        (
+            InductorExpr("load", ("arg0_1", InductorExpr("constant", (0,)))),
+            InductorExpr("constant", (1.0,)),
+        ),
+    )
+    return InductorLoopBody(
+        var_ranges={},
+        index_defs={},
+        store_buffer="buf0",
+        store_index=InductorExpr("constant", (0,)),
+        store_value=value,
+    )
+
+
+def _output_tail_loop_body() -> InductorLoopBody:
+    value = InductorExpr(
+        "add",
+        (
+            InductorExpr(
+                "mul",
+                (
+                    InductorExpr("load", ("arg0_1", InductorExpr("index", ("16*p0 + p1",)))),
+                    InductorExpr("constant", (0.125,)),
+                ),
+            ),
+            InductorExpr("load", ("arg1_1", InductorExpr("index", ("p1",)))),
+        ),
+    )
+    return InductorLoopBody(
+        var_ranges={"p0": "16", "p1": "16"},
+        index_defs={"index0": "16*p0 + p1", "index1": "p1"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("16*p0 + p1",)),
+        store_value=value,
+        input_buffers=(
+            InductorInputBuffer(buffer_name="arg0_1", graph_arg_index=0),
+            InductorInputBuffer(buffer_name="arg1_1", graph_arg_index=1),
+        ),
     )
 
 

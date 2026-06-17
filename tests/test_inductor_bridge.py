@@ -1,11 +1,13 @@
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch._inductor import config
 from torch._inductor.loop_body import LoopBody
 from torch._inductor.virtualized import V
 
-from kernmorph.inductor_bridge import loop_body_from_inductor_object
+from kernmorph import inductor_bridge
+from kernmorph.inductor_bridge import InductorBridgeError, InductorLoopBody, loop_body_from_inductor_object
 
 
 class _SizeVars:
@@ -39,3 +41,21 @@ def test_loop_body_object_capture():
     assert captured.index_defs["index1"] == "p0"
     assert captured.store_buffer == "buf0"
     assert captured.store_value.op == "where"
+
+
+def test_multiple_loop_bodies_raise_unsupported():
+    first = _minimal_loop_body("buf0")
+    second = _minimal_loop_body("buf1")
+
+    with pytest.raises(InductorBridgeError, match="final output selection is not implemented"):
+        inductor_bridge._select_single_loop_body((first, second))
+
+
+def _minimal_loop_body(store_buffer: str) -> InductorLoopBody:
+    return InductorLoopBody(
+        var_ranges={},
+        index_defs={},
+        store_buffer=store_buffer,
+        store_index=0,
+        store_value=0,
+    )

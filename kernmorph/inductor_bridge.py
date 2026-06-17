@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 import torch
+import torch._inductor.graph as inductor_graph
 import torch._inductor.scheduler as inductor_scheduler
 
 
@@ -30,6 +31,20 @@ class InductorExpr:
 
 
 @dataclass(frozen=True)
+class InductorInputBuffer:
+    """One Inductor input buffer and its delta graph argument index."""
+
+    buffer_name: str
+    graph_arg_index: int
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "buffer": self.buffer_name,
+            "graph_arg_index": self.graph_arg_index,
+        }
+
+
+@dataclass(frozen=True)
 class InductorLoopBody:
     """Object-level lowering of an isolated delta region by Inductor."""
 
@@ -43,6 +58,7 @@ class InductorLoopBody:
     # Scalar/tensor expression that will become the patch grammar.
     store_value: Any
     kernel_name: str | None = None
+    input_buffers: tuple[InductorInputBuffer, ...] = ()
 
     def summary(self) -> dict:
         return {
@@ -52,6 +68,7 @@ class InductorLoopBody:
             "store_index": _expr_to_dict(self.store_index),
             "store_value": _expr_to_dict(self.store_value),
             "kernel_name": self.kernel_name,
+            "input_buffers": [input_buffer.summary() for input_buffer in self.input_buffers],
         }
 
 
@@ -68,17 +85,38 @@ def compile_fx_with_inductor_loop_body(
         raise InductorBridgeError("CUDA is required for Inductor LoopBody lowering")
 
     captured_nodes: list[Any] = []
+    captured_input_buffers: list[InductorInputBuffer] = []
+    seen_input_buffers: set[str] = set()
     original_init = inductor_scheduler.SchedulerNode.__init__
+    original_placeholder = inductor_graph.GraphLowering.placeholder
 
     def hooked_init(self, *args, **kwargs):  # noqa: ANN001 - mirrors private API.
         original_init(self, *args, **kwargs)
         captured_nodes.append(self)
 
+    def hooked_placeholder(self, target, args, kwargs):  # noqa: ANN001 - mirrors private API.
+        result = original_placeholder(self, target, args, kwargs)
+        qualified = self.qualify_name(target)
+        original_input = getattr(self, "graph_inputs_original", {}).get(qualified)
+        buffer_name = getattr(original_input, "name", None)
+        if buffer_name is not None and buffer_name not in seen_input_buffers:
+            seen_input_buffers.add(buffer_name)
+            captured_input_buffers.append(
+                InductorInputBuffer(
+                    buffer_name=str(buffer_name),
+                    graph_arg_index=len(captured_input_buffers),
+                )
+            )
+        return result
+
     with tempfile.TemporaryDirectory(prefix="kernmorph-inductor-cache-") as cache_dir:
         old_cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
         try:
-            with patch.object(inductor_scheduler.SchedulerNode, "__init__", hooked_init):
+            with (
+                patch.object(inductor_scheduler.SchedulerNode, "__init__", hooked_init),
+                patch.object(inductor_graph.GraphLowering, "placeholder", hooked_placeholder),
+            ):
                 try:
                     compiled = torch.compile(graph_module, backend="inductor", fullgraph=True)
                     with torch.no_grad():
@@ -95,16 +133,28 @@ def compile_fx_with_inductor_loop_body(
                 os.environ["TORCHINDUCTOR_CACHE_DIR"] = old_cache
 
     loop_bodies = [
-        _loop_body_from_scheduler_node(node)
+        _loop_body_from_scheduler_node(node, tuple(captured_input_buffers))
         for node in captured_nodes
         if getattr(node, "_body", None) is not None
     ]
+    return _select_single_loop_body(tuple(loop_bodies))
+
+
+def _select_single_loop_body(loop_bodies: tuple[InductorLoopBody, ...]) -> InductorLoopBody:
     if not loop_bodies:
         raise InductorBridgeError("Inductor did not produce a pointwise LoopBody")
+    if len(loop_bodies) != 1:
+        raise InductorBridgeError(
+            f"Inductor produced {len(loop_bodies)} LoopBodies; final output selection is not implemented"
+        )
     return loop_bodies[0]
 
 
-def loop_body_from_inductor_object(loop_body: Any, kernel_name: str | None = None) -> InductorLoopBody:
+def loop_body_from_inductor_object(
+    loop_body: Any,
+    kernel_name: str | None = None,
+    input_buffers: tuple[InductorInputBuffer, ...] = (),
+) -> InductorLoopBody:
     index_defs = {name: str(expr) for name, expr in loop_body.indexing_exprs.items()}
     var_ranges = {str(symbol): str(size) for symbol, size in loop_body.var_ranges.items()}
     env: dict[torch.fx.Node, Any] = {}
@@ -145,12 +195,16 @@ def loop_body_from_inductor_object(loop_body: Any, kernel_name: str | None = Non
         store_index=store_expr.args[1],
         store_value=store_expr.args[2],
         kernel_name=kernel_name,
+        input_buffers=input_buffers,
     )
 
 
-def _loop_body_from_scheduler_node(node: Any) -> InductorLoopBody:
+def _loop_body_from_scheduler_node(
+    node: Any,
+    input_buffers: tuple[InductorInputBuffer, ...],
+) -> InductorLoopBody:
     name = node.get_name() if hasattr(node, "get_name") else None
-    return loop_body_from_inductor_object(node._body, kernel_name=name)
+    return loop_body_from_inductor_object(node._body, kernel_name=name, input_buffers=input_buffers)
 
 
 def _expr_from_call_method(node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> Any:

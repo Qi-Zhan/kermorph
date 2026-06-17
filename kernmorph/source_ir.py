@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from kernmorph.artifacts import ArtifactAdapter, ArtifactWrapperContext
+
 
 SourceNodeId: TypeAlias = str
 
@@ -133,6 +135,9 @@ class SourceValueSlot:
     producer_node_id: SourceNodeId
     value_name: str
     consumer_node_id: SourceNodeId | None = None
+    slot_node_id: SourceNodeId | None = None
+    value_expr: py_ast.expr | None = None
+    kernel_arguments: tuple["KernelArgument", ...] = ()
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -141,6 +146,12 @@ class SourceValueSlot:
         }
         if self.consumer_node_id is not None:
             result["consumer_node_id"] = self.consumer_node_id
+        if self.slot_node_id is not None:
+            result["slot_node_id"] = self.slot_node_id
+        if self.value_expr is not None:
+            result["value_expr"] = _unparse_fragment_node(self.value_expr)
+        if self.kernel_arguments:
+            result["kernel_arguments"] = [argument.summary() for argument in self.kernel_arguments]
         return result
 
 
@@ -151,12 +162,14 @@ class SourceCut:
     slot: SourceValueSlot
     input_holes: tuple[SourceValueHole, ...] = ()
     dropped_node_ids: tuple[SourceNodeId, ...] = ()
+    placement: str = "after_producer"
 
     def summary(self) -> dict[str, Any]:
         return {
             "slot": self.slot.summary(),
             "input_holes": [hole.summary() for hole in self.input_holes],
             "dropped_node_ids": list(self.dropped_node_ids),
+            "placement": self.placement,
         }
 
 
@@ -339,13 +352,20 @@ def render_candidate_artifact_source(
     patch: SynthesisPatch,
     function_name: str,
     entrypoint_name: str = "run_kernmorph_source",
+    artifact_adapters: tuple[ArtifactAdapter, ...] = (),
 ) -> str:
     """Render the final importable artifact with a public production entrypoint."""
     module_ast = copy.deepcopy(source_program.ast)
     applier = _SpliceRenderer(patch, entrypoint_name=entrypoint_name, function_name=None)
     patched = applier.visit(module_ast)
     _insert_helper_functions(patched, patch.helper_functions)
-    wrapper = _build_public_artifact_entrypoint(source_program, patched, entrypoint_name, function_name)
+    wrapper = _build_public_artifact_entrypoint(
+        source_program,
+        patched,
+        entrypoint_name,
+        function_name,
+        artifact_adapters,
+    )
     patched.body = [
         stmt
         for stmt in patched.body
@@ -589,7 +609,9 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         for splice in patch.splices:
             producer_id = splice.cut.slot.producer_node_id
             consumer_id = splice.cut.slot.consumer_node_id
-            if producer_id in self.drop_node_ids and consumer_id is not None:
+            if splice.cut.placement == "before_consumer" and consumer_id is not None:
+                self.splices_before.setdefault(consumer_id, []).append(splice)
+            elif producer_id in self.drop_node_ids and consumer_id is not None:
                 self.splices_before.setdefault(consumer_id, []).append(splice)
             else:
                 self.splices_after.setdefault(producer_id, []).append(splice)
@@ -635,14 +657,14 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             py_ast.keyword(arg=keyword.arg, value=self.visit(keyword.value))
             for keyword in node.keywords
         ]
-        kernel_name = _launch_target_name(node.func)
+        kernel_name = _launch_target_name(node.func) or _call_name(node.func)
         if kernel_name is None or kernel_name not in self.kernel_arguments:
             return node
         existing = {_unparse_fragment_node(arg) for arg in node.args}
         scope_names = self.scope_stack[-1] if self.scope_stack else set()
         insert_at = min(self.kernel_argument_insert_index.get(kernel_name, len(node.args)), len(node.args))
         for argument in self.kernel_arguments[kernel_name]:
-            if argument.arg_name not in scope_names:
+            if not _loaded_names(argument.source_expr) <= scope_names:
                 continue
             rendered = _unparse_fragment_node(argument.source_expr)
             if rendered in existing:
@@ -743,6 +765,7 @@ def _build_public_artifact_entrypoint(
     module_ast: py_ast.Module,
     entrypoint_name: str,
     function_name: str,
+    artifact_adapters: tuple[ArtifactAdapter, ...],
 ) -> py_ast.FunctionDef:
     functions = _top_level_functions(module_ast)
     witness = functions.get(entrypoint_name)
@@ -752,7 +775,7 @@ def _build_public_artifact_entrypoint(
     apply_entrypoint = _infer_apply_entrypoint(module_ast)
     if apply_entrypoint is None:
         raise NoPublicArtifactEntrypointError("no top-level Class.apply public callable found")
-    return _build_apply_wrapper(source_program, witness, apply_entrypoint, function_name)
+    return _build_apply_wrapper(source_program, witness, apply_entrypoint, function_name, artifact_adapters)
 
 
 def _infer_apply_entrypoint(module_ast: py_ast.Module) -> _ApplyEntrypoint | None:
@@ -802,6 +825,7 @@ def _build_apply_wrapper(
     witness: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
     apply_entrypoint: _ApplyEntrypoint,
     function_name: str,
+    artifact_adapters: tuple[ArtifactAdapter, ...],
 ) -> py_ast.FunctionDef:
     witness_arg_names = _positional_arg_names(witness)
     witness_assigned_names = _assigned_names_in_statements(witness.body)
@@ -843,7 +867,16 @@ def _build_apply_wrapper(
                 ),
             ),
         )
-    setup_statements.extend(_grouped_kv_normalization_statements(public_args))
+    context = ArtifactWrapperContext(
+        public_args=tuple(public_args),
+        required_args=tuple(required_args),
+        optional_args=tuple(optional_args),
+        call_args=tuple(copy.deepcopy(arg) for arg in call_args),
+        apply_name=apply_entrypoint.public_name,
+        function_name=function_name,
+    )
+    for adapter in artifact_adapters:
+        setup_statements.extend(copy.deepcopy(list(adapter.setup_statements(context))))
     setup_statements.extend(
         _artifact_return_statements(
             py_ast.Call(
@@ -942,21 +975,6 @@ def _needed_setup_statements(statements: list[py_ast.stmt], needed_names: set[st
         needed.update(_loaded_names(stmt))
     selected.reverse()
     return selected
-
-
-def _grouped_kv_normalization_statements(public_args: list[str]) -> list[py_ast.stmt]:
-    if not {"q", "k", "v"}.issubset(public_args):
-        return []
-    return py_ast.parse(
-        """
-if k.shape[1] != q.shape[1]:
-    if q.shape[1] % k.shape[1] != 0:
-        raise ValueError("q heads must be a multiple of kv heads")
-    __kernmorph_kv_repeats = q.shape[1] // k.shape[1]
-    k = k.repeat_interleave(__kernmorph_kv_repeats, dim=1)
-    v = v.repeat_interleave(__kernmorph_kv_repeats, dim=1)
-"""
-    ).body
 
 
 def _artifact_return_statements(call: py_ast.Call, restore_dtype: bool) -> list[py_ast.stmt]:

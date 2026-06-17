@@ -1,6 +1,7 @@
 import ast
 import textwrap
 import inspect
+from contextlib import contextmanager
 from typing import Tuple, List
 from pathlib import Path
 
@@ -1132,6 +1133,65 @@ def _patch_lang(fn):
         _patch_builtin(tensor_descriptor_type, interpreter_builder)
 
 
+@contextmanager
+def _patched_lang(fn):
+    state = _snapshot_triton_language_state()
+    try:
+        _patch_lang(fn)
+        yield
+    finally:
+        _restore_triton_language_state(state)
+
+
+def _snapshot_triton_language_state():
+    return tuple((obj, _snapshot_attributes(obj)) for obj in _triton_language_patch_objects())
+
+
+def _restore_triton_language_state(state) -> None:
+    for obj, attributes in reversed(state):
+        _restore_attributes(obj, attributes)
+
+
+def _triton_language_patch_objects() -> tuple[object, ...]:
+    candidates = [
+        tl,
+        tl.core,
+        tl.tensor,
+        getattr(tl, "math", None),
+        getattr(tl.core, "tensor", None),
+        getattr(tl.core, "dtype", None),
+        getattr(tl.core, "tensor_descriptor", None),
+    ]
+    objects: list[object] = []
+    seen: set[int] = set()
+    for obj in candidates:
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        objects.append(obj)
+    return tuple(objects)
+
+
+def _snapshot_attributes(obj: object) -> dict[str, object]:
+    try:
+        return dict(vars(obj))
+    except TypeError:
+        return {}
+
+
+def _restore_attributes(obj: object, snapshot: dict[str, object]) -> None:
+    for name in set(dir(obj)) - set(snapshot):
+        try:
+            delattr(obj, name)
+        except Exception:
+            pass
+    for name, value in snapshot.items():
+        try:
+            setattr(obj, name, value)
+        except Exception:
+            pass
+
+
 def _tuple_create(arg, contents):
     # NamedTuples and tuples have different construction semantics. NamedTuple
     # has a constructor that takes individual arguments, while tuple takes an
@@ -1255,29 +1315,28 @@ class GridExecutor:
         kwargs = {k: v for k, v in kwargs.items() if k in argspec.args}
         # copy arguments to the host
         args_hst, kwargs_hst = self._init_args_hst(args_dev, kwargs)
-        # remaps core language functions to interpreted ones
-        _patch_lang(self.fn)
-        # we need to copy arguments to the host for the interpreter
-        # implicitly convert tensor arguments to their base pointers
-        args = inspect.getcallargs(self.fn, *args_hst, **kwargs_hst)
-        args = {name: arg if name in self.constexprs else _implicit_cvt(arg) for name, arg in args.items()}
-        # iterate through grid
-        grid = self.grid(args) if callable(self.grid) else self.grid
-        assert len(grid) <= 3, "grid must have at most 3 dimensions"
-        grid = grid + (1, ) * (3 - len(grid))
-        interpreter_builder.set_grid_dim(*grid)
-        _km_set_execution_context(grid=grid)
-        try:
-            for x in range(grid[0]):
-                for y in range(grid[1]):
-                    for z in range(grid[2]):
-                        interpreter_builder.set_grid_idx(x, y, z)
-                        _km_set_execution_context(program_id=(x, y, z))
-                        self.fn(**args)
-        except Exception as e:
-            raise InterpreterError(repr(e)) from e
-        finally:
-            _km_clear_execution_context()
+        with _patched_lang(self.fn):
+            # we need to copy arguments to the host for the interpreter
+            # implicitly convert tensor arguments to their base pointers
+            args = inspect.getcallargs(self.fn, *args_hst, **kwargs_hst)
+            args = {name: arg if name in self.constexprs else _implicit_cvt(arg) for name, arg in args.items()}
+            # iterate through grid
+            grid = self.grid(args) if callable(self.grid) else self.grid
+            assert len(grid) <= 3, "grid must have at most 3 dimensions"
+            grid = grid + (1, ) * (3 - len(grid))
+            interpreter_builder.set_grid_dim(*grid)
+            _km_set_execution_context(grid=grid)
+            try:
+                for x in range(grid[0]):
+                    for y in range(grid[1]):
+                        for z in range(grid[2]):
+                            interpreter_builder.set_grid_idx(x, y, z)
+                            _km_set_execution_context(program_id=(x, y, z))
+                            self.fn(**args)
+            except Exception as e:
+                raise InterpreterError(repr(e)) from e
+            finally:
+                _km_clear_execution_context()
         # copy arguments back to propagate side-effects
         self._restore_args_dev(args_dev, args_hst, kwargs, kwargs_hst)
 
@@ -1428,9 +1487,9 @@ class InterpretedFunction:
 
     def __call__(self, *args, **kwargs):
         # This is a device function call
-        _patch_lang(self.fn)
-        fn = self.rewrite()
-        try:
-            return fn(*args, **kwargs)
-        except Exception as e:
-            raise InterpreterError(repr(e)) from e
+        with _patched_lang(self.fn):
+            fn = self.rewrite()
+            try:
+                return fn(*args, **kwargs)
+            except Exception as e:
+                raise InterpreterError(repr(e)) from e

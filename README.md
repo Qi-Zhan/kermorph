@@ -116,6 +116,9 @@ come from Triton official tutorials. Embedding and stencil use task-local
 Triton source programs because there is no direct official tutorial with the
 same semantic variant.
 
+See `benchmarks/tasks/PROVENANCE.md` for the current source-lineage record and
+the remaining publication checklist.
+
 ## KernMorph
 
 KernMorph is the method shell for generating task candidates. Its method inputs

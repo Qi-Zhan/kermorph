@@ -9,7 +9,7 @@ def _stencil_source_kernel(
     x,
     coeffs,
     out,
-    n: tl.constexpr,
+    n,
     BLOCK_N: tl.constexpr,
 ):
     batch_id = tl.program_id(0)

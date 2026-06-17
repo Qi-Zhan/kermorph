@@ -7,6 +7,7 @@ __pycache__/
 # Local benchmark outputs and generated candidates.
 results/
 generated/
+artifacts/
 
 # Downloaded papers and local paper drafts/build artifacts.
 papers/

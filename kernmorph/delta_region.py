@@ -336,8 +336,10 @@ def build_delta_subgraph(
     for node in target_graph_module.graph.nodes:
         if node not in needed:
             continue
-        if node.name == region.target_anchor or node.op == "placeholder":
+        if node.name == region.target_anchor:
             placeholder_for(node)
+            continue
+        if node.op == "placeholder":
             continue
 
         copied = graph.node_copy(

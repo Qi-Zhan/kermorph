@@ -180,6 +180,54 @@ def run_kernmorph_source(x, bias, params):
     assert "_kernel[1,](x, x, bias, x.numel(), BLOCK=4)" in rendered
 
 
+def test_render_candidate_source_forwards_expression_kernel_argument(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _inner(x, scale, BLOCK: tl.constexpr):
+    return x * scale
+
+
+@triton.jit
+def _outer(x, scale, factor, BLOCK: tl.constexpr):
+    return _inner(x, scale, BLOCK)
+
+
+def run_kernmorph_source(x, scale, factor, params):
+    return _outer(x, scale, factor, BLOCK=4)
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_inner",
+                    arg_name="__km_scale_scale_factor",
+                    source_expr=ast.BinOp(
+                        left=ast.Name(id="scale", ctx=ast.Load()),
+                        op=ast.Mult(),
+                        right=ast.Name(id="factor", ctx=ast.Load()),
+                    ),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _inner(x, scale, __km_scale_scale_factor, BLOCK: tl.constexpr):" in rendered
+    assert "_inner(x, scale, scale * factor, BLOCK)" in rendered
+
+
 def test_render_candidate_artifact_uses_public_apply_entrypoint(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
@@ -254,4 +302,4 @@ def run_kernmorph_source(q, k, v, params):
     assert "BLOCK_M=block_m" not in rendered
     assert "__kernmorph_result = attention(q, k, v, sm_scale, False)" in rendered
     assert "__kernmorph_result = __kernmorph_result.to(__kernmorph_output_dtype)" in rendered
-    assert "k = k.repeat_interleave(__kernmorph_kv_repeats, dim=1)" in rendered
+    assert "repeat_interleave" not in rendered

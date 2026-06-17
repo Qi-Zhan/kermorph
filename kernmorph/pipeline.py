@@ -202,6 +202,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         source_runtime=source_runtime,
         correspondence=correspondence,
         delta_lowerings=lowerings,
+        artifact_adapters=_artifact_adapters_for_task(task_dir),
     )
     return PipelineEvidence(
         task_dir=task_dir,
@@ -217,6 +218,12 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         delta_lowerings=lowerings,
         synthesis_inputs=synthesis_inputs,
     )
+
+
+def _artifact_adapters_for_task(task_dir: Path):
+    from benchmarks.lib.artifact_adapters import artifact_adapters_for_task
+
+    return artifact_adapters_for_task(task_dir)
 
 
 def format_pipeline_evidence(
