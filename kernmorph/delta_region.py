@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import reduce
+from operator import mul
 from typing import Any
 
 import torch
 from torch.fx import Graph, GraphModule, Node
 
 from kernmorph.graph_diff import OverlayGraph
-from kernmorph.inductor_bridge import InductorLoopBody
+from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody
+
+
+class UnsupportedViewLoweringError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -91,6 +97,26 @@ class DeltaLowering:
         if self.loop_body is not None:
             result["inductor_loop"] = self.loop_body.summary()
         return result
+
+
+@dataclass(frozen=True)
+class _AffineCoord:
+    coeffs: tuple[int, ...]
+    constant: int = 0
+
+    def scale_add(self, scale: int, offset: int) -> "_AffineCoord":
+        return _AffineCoord(
+            coeffs=tuple(scale * coeff for coeff in self.coeffs),
+            constant=scale * self.constant + offset,
+        )
+
+
+@dataclass(frozen=True)
+class _ViewValue:
+    placeholder_index: int
+    base_shape: tuple[int, ...]
+    shape: tuple[int, ...]
+    coords: tuple[_AffineCoord, ...]
 
 
 def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
@@ -358,6 +384,261 @@ def build_delta_subgraph(
         placeholders=tuple(placeholders),
         output=region.target_output,
     )
+
+
+def lower_view_subgraph_to_loop_body(subgraph: DeltaSubgraph) -> InductorLoopBody | None:
+    """Lower a view-only FX delta into an affine load/store LoopBody.
+
+    This handles view semantics that Inductor may not materialize as a pointwise
+    store, e.g. aten.slice.Tensor. Non-view subgraphs return None so the caller
+    can continue with normal Inductor lowering.
+    """
+    nodes = list(subgraph.graph_module.graph.nodes)
+    call_nodes = [node for node in nodes if node.op == "call_function"]
+    if not call_nodes:
+        return None
+    if not all(_is_supported_view_target(node.target) for node in call_nodes):
+        if any(_is_view_target(node.target) for node in call_nodes):
+            unsupported = sorted({_target_name(node.target) for node in call_nodes})
+            raise UnsupportedViewLoweringError(
+                "unsupported view-only delta subgraph ops: " + ", ".join(unsupported)
+            )
+        return None
+
+    env: dict[Node, _ViewValue] = {}
+    placeholder_index = 0
+    output_value: _ViewValue | None = None
+
+    for node in nodes:
+        if node.op == "placeholder":
+            shape = _tensor_shape(node)
+            if shape is None:
+                raise UnsupportedViewLoweringError(f"view placeholder {node.name!r} has no tensor shape metadata")
+            if any(dim <= 0 for dim in shape):
+                raise UnsupportedViewLoweringError(f"view placeholder {node.name!r} has non-positive shape {shape}")
+            coords = tuple(
+                _AffineCoord(tuple(1 if index == dim else 0 for index in range(len(shape))))
+                for dim in range(len(shape))
+            )
+            env[node] = _ViewValue(
+                placeholder_index=placeholder_index,
+                base_shape=shape,
+                shape=shape,
+                coords=coords,
+            )
+            placeholder_index += 1
+            continue
+
+        if node.op == "call_function":
+            env[node] = _lower_view_call(node, env)
+            continue
+
+        if node.op == "output":
+            output_value = _resolve_output_view(node, env)
+            continue
+
+    if output_value is None:
+        raise UnsupportedViewLoweringError("view delta subgraph has no view output")
+    if output_value.placeholder_index != 0:
+        raise UnsupportedViewLoweringError("view delta output is not derived from the first placeholder")
+    if any(dim <= 0 for dim in output_value.shape):
+        raise UnsupportedViewLoweringError(f"view output has non-positive shape {output_value.shape}")
+
+    output_index = _flatten_index_expr(_logical_coords(len(output_value.shape)), output_value.shape)
+    input_index = _flatten_index_expr(output_value.coords, output_value.base_shape)
+    input_buffer = "arg0_1"
+    return InductorLoopBody(
+        var_ranges={f"p{index}": str(dim) for index, dim in enumerate(output_value.shape)},
+        index_defs={
+            "index0": output_index,
+            "index1": input_index,
+        },
+        store_buffer="buf0",
+        store_index=InductorExpr("index", (output_index,)),
+        store_value=InductorExpr(
+            "load",
+            (
+                input_buffer,
+                InductorExpr("index", (input_index,)),
+            ),
+        ),
+        input_buffers=(InductorInputBuffer(buffer_name=input_buffer, graph_arg_index=0),),
+    )
+
+
+def _lower_view_call(node: Node, env: dict[Node, _ViewValue]) -> _ViewValue:
+    if _target_name(node.target) == "aten.slice.Tensor":
+        return _lower_slice_view(node, env)
+    raise UnsupportedViewLoweringError(f"unsupported view op: {_target_name(node.target)}")
+
+
+def _lower_slice_view(node: Node, env: dict[Node, _ViewValue]) -> _ViewValue:
+    if not node.args or not isinstance(node.args[0], Node):
+        raise UnsupportedViewLoweringError("aten.slice.Tensor expects a tensor input")
+    base = env.get(node.args[0])
+    if base is None:
+        raise UnsupportedViewLoweringError("aten.slice.Tensor input is not a view value")
+    rank = len(base.shape)
+    dim = _normalize_dim(_int_arg(node.args, 1, 0), rank)
+    step = _int_arg(node.args, 4, 1)
+    if step <= 0:
+        raise UnsupportedViewLoweringError(f"aten.slice.Tensor only supports positive step, got {step}")
+    start = _normalize_slice_bound(_optional_int_arg(node.args, 2), base.shape[dim], default=0)
+    end = _normalize_slice_bound(_optional_int_arg(node.args, 3), base.shape[dim], default=base.shape[dim])
+    if end < start:
+        end = start
+
+    output_shape = _tensor_shape(node)
+    if output_shape is None:
+        output_shape = tuple(
+            _slice_extent(start, end, step) if index == dim else size
+            for index, size in enumerate(base.shape)
+        )
+    if len(output_shape) != rank:
+        raise UnsupportedViewLoweringError("aten.slice.Tensor changed rank unexpectedly")
+
+    coords = list(base.coords)
+    coords[dim] = coords[dim].scale_add(step, start)
+    return _ViewValue(
+        placeholder_index=base.placeholder_index,
+        base_shape=base.base_shape,
+        shape=output_shape,
+        coords=tuple(coords),
+    )
+
+
+def _resolve_output_view(node: Node, env: dict[Node, _ViewValue]) -> _ViewValue:
+    if len(node.args) != 1:
+        raise UnsupportedViewLoweringError("view delta output expects one arg tuple")
+    output = node.args[0]
+    if isinstance(output, tuple):
+        if len(output) != 1:
+            raise UnsupportedViewLoweringError("view delta output tuple must contain one value")
+        output = output[0]
+    if not isinstance(output, Node):
+        raise UnsupportedViewLoweringError("view delta output is not an FX node")
+    result = env.get(output)
+    if result is None:
+        raise UnsupportedViewLoweringError("view delta output is not a view value")
+    return result
+
+
+def _is_supported_view_target(target: Any) -> bool:
+    return _target_name(target) == "aten.slice.Tensor"
+
+
+def _is_view_target(target: Any) -> bool:
+    return _target_name(target).startswith("aten.slice") or _target_name(target).startswith("aten.select")
+
+
+def _target_name(target: Any) -> str:
+    if hasattr(target, "_schema"):
+        base = str(target._schema.name).replace("::", ".")
+        return base + ("." + target._schema.overload_name if target._schema.overload_name else "")
+    if hasattr(target, "__module__") and hasattr(target, "__name__"):
+        return f"{target.__module__}.{target.__name__}"
+    return str(target)
+
+
+def _tensor_shape(node: Node) -> tuple[int, ...] | None:
+    tensor_meta = node.meta.get("tensor_meta")
+    shape = getattr(tensor_meta, "shape", None)
+    if shape is None:
+        return None
+    return tuple(int(dim) for dim in shape)
+
+
+def _int_arg(args: tuple[Any, ...], index: int, default: int) -> int:
+    if index >= len(args):
+        return default
+    value = args[index]
+    if value is None:
+        return default
+    if not isinstance(value, int):
+        raise UnsupportedViewLoweringError(f"expected integer view argument at index {index}, got {value!r}")
+    return int(value)
+
+
+def _optional_int_arg(args: tuple[Any, ...], index: int) -> int | None:
+    if index >= len(args):
+        return None
+    value = args[index]
+    if value is None:
+        return None
+    if not isinstance(value, int):
+        raise UnsupportedViewLoweringError(f"expected integer slice bound at index {index}, got {value!r}")
+    return int(value)
+
+
+def _normalize_dim(dim: int, rank: int) -> int:
+    if dim < 0:
+        dim += rank
+    if dim < 0 or dim >= rank:
+        raise UnsupportedViewLoweringError(f"view dim {dim} out of range for rank {rank}")
+    return dim
+
+
+def _normalize_slice_bound(value: int | None, dim_size: int, default: int) -> int:
+    if value is None:
+        value = default
+    if value < 0:
+        value += dim_size
+    return min(max(value, 0), dim_size)
+
+
+def _slice_extent(start: int, end: int, step: int) -> int:
+    if end <= start:
+        return 0
+    return (end - start + step - 1) // step
+
+
+def _logical_coords(rank: int) -> tuple[_AffineCoord, ...]:
+    return tuple(
+        _AffineCoord(tuple(1 if index == dim else 0 for index in range(rank)))
+        for dim in range(rank)
+    )
+
+
+def _flatten_index_expr(coords: tuple[_AffineCoord, ...], shape: tuple[int, ...]) -> str:
+    strides = _row_major_strides(shape)
+    terms: list[str] = []
+    constant = 0
+    for coord, stride in zip(coords, strides, strict=True):
+        constant += coord.constant * stride
+        for index, coeff in enumerate(coord.coeffs):
+            scaled = coeff * stride
+            if scaled == 0:
+                continue
+            symbol = f"p{index}"
+            if scaled == 1:
+                terms.append(symbol)
+            elif scaled == -1:
+                terms.append(f"-{symbol}")
+            else:
+                terms.append(f"{scaled}*{symbol}")
+    if constant:
+        terms.append(str(constant))
+    return _join_index_terms(terms)
+
+
+def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides: list[int] = []
+    for index in range(len(shape)):
+        suffix = shape[index + 1 :]
+        strides.append(reduce(mul, suffix, 1))
+    return tuple(strides)
+
+
+def _join_index_terms(terms: list[str]) -> str:
+    if not terms:
+        return "0"
+    result = terms[0]
+    for term in terms[1:]:
+        if term.startswith("-"):
+            result += f" - {term[1:]}"
+        else:
+            result += f" + {term}"
+    return result
 
 
 def _collect_target_region_nodes(

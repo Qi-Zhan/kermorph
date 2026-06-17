@@ -527,6 +527,141 @@ def run_kernmorph_source(a, bias, params):
     )
 
 
+def test_enumerate_patches_composes_independent_splices(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+def run_kernmorph_source(x, params):
+    y = x
+    z = x
+    return y + z
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    y_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "y"
+    )
+    z_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "z"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("y", y_id, "run_kernmorph_source", (4,)),
+            _snapshot("z", z_id, "run_kernmorph_source", (4,)),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="anchor0",
+                    source_node_id=y_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "y"},
+                ),
+                ExecutionMatch(
+                    fx_node_id="anchor1",
+                    source_node_id=z_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "z"},
+                ),
+            ]
+        ),
+        delta_lowerings=(
+            _add_one_delta_lowering("anchor0", "consumer0", target_output="add_y"),
+            _add_one_delta_lowering("anchor1", "consumer1", target_output="add_z"),
+        ),
+    )
+
+    patches = list(enumerate_synthesis_patches(inputs, function_name="generated_kernel"))
+
+    composed = [patch for patch in patches if patch.metadata["strategy"] == "delta_helper_composer"]
+    assert composed
+    assert any(len(patch.splices) == 2 for patch in composed)
+
+
+def test_enumerate_patches_does_not_compose_duplicate_target_outputs(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+def run_kernmorph_source(x, params):
+    y = x
+    z = x
+    return y + z
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    y_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "y"
+    )
+    z_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "z"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("y", y_id, "run_kernmorph_source", (4,)),
+            _snapshot("z", z_id, "run_kernmorph_source", (4,)),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="anchor0",
+                    source_node_id=y_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "y"},
+                ),
+                ExecutionMatch(
+                    fx_node_id="anchor1",
+                    source_node_id=z_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "z"},
+                ),
+            ]
+        ),
+        delta_lowerings=(
+            _add_one_delta_lowering("anchor0", "consumer0", target_output="same_delta"),
+            _add_one_delta_lowering("anchor1", "consumer1", target_output="same_delta"),
+        ),
+    )
+
+    patches = list(enumerate_synthesis_patches(inputs, function_name="generated_kernel"))
+
+    assert patches
+    assert not any(patch.metadata["strategy"] == "delta_helper_composer" for patch in patches)
+
+
 def test_verifier_uses_source_output_dtype_for_tolerance(tmp_path):
     (tmp_path / "source.py").write_text(
         """
@@ -654,15 +789,19 @@ def _causal_delta_lowering() -> DeltaLowering:
     )
 
 
-def _add_one_delta_lowering() -> DeltaLowering:
+def _add_one_delta_lowering(
+    source_anchor: str = "anchor",
+    source_consumer: str = "consumer",
+    target_output: str = "add",
+) -> DeltaLowering:
     return DeltaLowering(
         region=DeltaRegion(
             kind="insertion",
-            source_anchor="anchor",
-            target_anchor="anchor",
-            source_consumer="consumer",
-            target_consumer="consumer",
-            target_output="add",
+            source_anchor=source_anchor,
+            target_anchor=source_anchor,
+            source_consumer=source_consumer,
+            target_consumer=source_consumer,
+            target_output=target_output,
             target_consumer_role="arg:0",
             target_consumer_op="aten::add",
             target_nodes=("add",),

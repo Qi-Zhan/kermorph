@@ -98,6 +98,56 @@ def run_kernmorph_source(x, params):
     assert "return y" in rendered
 
 
+def test_render_candidate_source_replaces_expression_node(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+def run_kernmorph_source(x, params):
+    y = x + 1
+    return y
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    assign_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "y"
+    )
+    expr_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "arithmetic_expr"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(
+                DeltaSplice(
+                    cut=SourceCut(
+                        slot=SourceValueSlot(
+                            producer_node_id=assign_id,
+                            slot_node_id=expr_id,
+                            value_name="x + 1",
+                            value_expr=ast.parse("x + 1", mode="eval").body,
+                        ),
+                        placement="replace_expr",
+                    ),
+                    fragment=DeltaFragment(
+                        statements=(ast.parse("__slot_output = value * 2").body[0],),
+                    ),
+                    bindings={"value": ast.parse("x + 1", mode="eval").body},
+                ),
+            )
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def generated_kernel" in rendered
+    assert "y = (x + 1) * 2" in rendered
+
+
 def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(

@@ -47,7 +47,7 @@ class SourceValueGraph:
         argument_values = self.argument_values_for_function(source_info.function_name)
         in_scope = set(_in_scope_names(self.source_program, input_slot.producer_node_id))
         in_scope.add(input_slot.value_name)
-        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        seen: set[tuple[SourceNodeId | None, str, tuple[tuple[str, str], ...]]] = set()
 
         def make_slot(
             expr: py_ast.expr,
@@ -100,6 +100,38 @@ class SourceValueGraph:
         )
         if fallback is not None:
             yield fallback
+
+    def expression_slots_for_function(
+        self,
+        function_name: str,
+    ) -> Iterable[SourceValueSlot]:
+        function = self.source_program.functions.get(function_name)
+        if function is None:
+            return
+
+        argument_values = self.argument_values_for_function(function_name)
+        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        for stmt in _statements_in_execution_order(function.node.body):
+            stmt_id = get_source_node_id(stmt)
+            if stmt_id is None:
+                continue
+            available_names = set(_in_scope_names(self.source_program, stmt_id))
+            for expr in _replaceable_exprs_in_statement(stmt):
+                slot_node_id = get_source_expr_id(expr) or get_source_node_id(expr)
+                if slot_node_id is None:
+                    continue
+                used = _used_names(expr)
+                if not used <= available_names:
+                    continue
+                for slot in self._make_expression_slots(
+                    stmt_id,
+                    slot_node_id,
+                    expr,
+                    argument_values,
+                    function_name,
+                    seen,
+                ):
+                    yield slot
 
     def argument_values_for_function(self, function_name: str) -> dict[str, tuple[SourceArgumentValue, ...]]:
         cached = self._argument_values.get(function_name)
@@ -206,6 +238,50 @@ class SourceValueGraph:
                     )
                 )
             yield rewritten, tuple(kernel_arguments)
+
+    def _make_expression_slots(
+        self,
+        producer_node_id: SourceNodeId,
+        slot_node_id: SourceNodeId,
+        expr: py_ast.expr,
+        argument_values: dict[str, tuple[SourceArgumentValue, ...]],
+        function_name: str,
+        seen: set[tuple[SourceNodeId | None, str, tuple[tuple[str, str], ...]]],
+    ) -> Iterable[SourceValueSlot]:
+        def make_slot(
+            value_expr: py_ast.expr,
+            kernel_arguments: tuple[KernelArgument, ...] = (),
+        ) -> SourceValueSlot | None:
+            key = (
+                slot_node_id,
+                py_ast.dump(value_expr, include_attributes=False),
+                tuple(
+                    (argument.arg_name, py_ast.dump(argument.source_expr, include_attributes=False))
+                    for argument in kernel_arguments
+                ),
+            )
+            if key in seen:
+                return None
+            seen.add(key)
+            return SourceValueSlot(
+                producer_node_id=producer_node_id,
+                value_name=_unparse_expr(value_expr),
+                slot_node_id=slot_node_id,
+                value_expr=copy.deepcopy(value_expr),
+                kernel_arguments=kernel_arguments,
+            )
+
+        slot = make_slot(expr)
+        if slot is not None:
+            yield slot
+        for alias_expr, kernel_arguments in self._alias_expression_slots(
+            expr,
+            argument_values,
+            function_name,
+        ):
+            slot = make_slot(alias_expr, kernel_arguments)
+            if slot is not None:
+                yield slot
 
 
 def build_source_value_graph(source_program: SourceProgram) -> SourceValueGraph:
@@ -348,6 +424,103 @@ def _value_exprs_in_statement(stmt: py_ast.stmt) -> Iterable[py_ast.expr]:
         return
 
 
+def _replaceable_exprs_in_statement(stmt: py_ast.stmt) -> Iterable[py_ast.expr]:
+    if isinstance(stmt, py_ast.Assign):
+        yield from _replaceable_exprs(stmt.value)
+        return
+    if isinstance(stmt, py_ast.AnnAssign):
+        if stmt.value is not None:
+            yield from _replaceable_exprs(stmt.value)
+        return
+    if isinstance(stmt, py_ast.AugAssign):
+        yield from _replaceable_exprs(stmt.value)
+        return
+    if isinstance(stmt, py_ast.Return):
+        if stmt.value is not None:
+            yield from _replaceable_exprs(stmt.value)
+        return
+    if isinstance(stmt, py_ast.Expr):
+        yield from _replaceable_exprs(stmt.value)
+        return
+    if isinstance(stmt, py_ast.If):
+        yield from _replaceable_exprs(stmt.test)
+        return
+    if isinstance(stmt, py_ast.While):
+        yield from _replaceable_exprs(stmt.test)
+        return
+    if isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+        yield from _replaceable_exprs(stmt.iter)
+        return
+
+
+def _replaceable_exprs(expr: py_ast.expr) -> Iterable[py_ast.expr]:
+    if _is_replaceable_expr(expr):
+        yield expr
+    for child in _replaceable_expr_children(expr):
+        yield from _replaceable_exprs(child)
+
+
+def _replaceable_expr_children(expr: py_ast.expr) -> Iterable[py_ast.expr]:
+    if isinstance(expr, py_ast.Call):
+        yield from _replaceable_call_children(expr)
+        return
+
+    for field_name, value in py_ast.iter_fields(expr):
+        if field_name == "ctx":
+            continue
+        if isinstance(value, py_ast.expr):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, py_ast.expr):
+                    yield item
+
+
+def _replaceable_call_children(call: py_ast.Call) -> Iterable[py_ast.expr]:
+    call_name = _call_name(call.func)
+    if call_name == "tl.store":
+        yield from _call_positional_args(call, 0, 1)
+        yield from _call_keyword_values(call, {"mask"})
+        return
+    if call_name == "tl.load":
+        yield from _call_positional_args(call, 0)
+        yield from _call_keyword_values(call, {"mask", "other"})
+        return
+    if isinstance(call.func, py_ast.Attribute):
+        receiver = call.func.value
+        if isinstance(receiver, py_ast.expr):
+            yield receiver
+
+
+def _call_positional_args(call: py_ast.Call, *arg_indexes: int) -> Iterable[py_ast.expr]:
+    for index in arg_indexes:
+        if index < len(call.args):
+            yield call.args[index]
+
+
+def _call_keyword_values(call: py_ast.Call, names: set[str]) -> Iterable[py_ast.expr]:
+    for keyword in call.keywords:
+        if keyword.arg in names:
+            yield keyword.value
+
+
+def _is_replaceable_expr(expr: py_ast.expr) -> bool:
+    if get_source_expr_id(expr) is None:
+        return False
+    if isinstance(expr, py_ast.Name):
+        return isinstance(expr.ctx, py_ast.Load)
+    if isinstance(expr, py_ast.Call) and _call_name(expr.func) == "tl.store":
+        return False
+    return not _contains_store_context(expr)
+
+
+def _contains_store_context(expr: py_ast.expr) -> bool:
+    return any(
+        isinstance(child, py_ast.Name) and isinstance(child.ctx, (py_ast.Store, py_ast.Del))
+        for child in py_ast.walk(expr)
+    )
+
+
 def _calls_in_current_statement(stmt: py_ast.stmt) -> Iterable[py_ast.Call]:
     for expr in _value_exprs_in_statement(stmt):
         for node in py_ast.walk(expr):
@@ -467,6 +640,13 @@ def _used_names(node: py_ast.AST) -> set[str]:
     return names
 
 
+def _statements_in_execution_order(statements: list[py_ast.stmt]) -> Iterable[py_ast.stmt]:
+    for stmt in statements:
+        yield stmt
+        for body in _nested_statement_lists(stmt):
+            yield from _statements_in_execution_order(body)
+
+
 def _nested_statement_lists(stmt: py_ast.stmt) -> tuple[list[py_ast.stmt], ...]:
     bodies: list[list[py_ast.stmt]] = []
     for field_name in ("body", "orelse", "finalbody"):
@@ -476,6 +656,10 @@ def _nested_statement_lists(stmt: py_ast.stmt) -> tuple[list[py_ast.stmt], ...]:
     if isinstance(stmt, py_ast.Try):
         bodies.extend(handler.body for handler in stmt.handlers)
     return tuple(bodies)
+
+
+def _unparse_expr(expr: py_ast.expr) -> str:
+    return py_ast.unparse(py_ast.fix_missing_locations(copy.deepcopy(expr)))
 
 
 def _call_name(node: py_ast.AST) -> str | None:

@@ -553,6 +553,23 @@ class _FunctionAnnotator:
             self._annotate_expr(expr.orelse, f"{node_id}/orelse")
             return node_id
 
+        if isinstance(expr, py_ast.Subscript):
+            node_id = f"{path}/subscript"
+            self._record(expr, node_id, "subscript_expr")
+            self._annotate_expr(expr.value, f"{node_id}/value")
+            self._annotate_expr(expr.slice, f"{node_id}/slice")
+            return node_id
+
+        if isinstance(expr, py_ast.Name) and isinstance(expr.ctx, py_ast.Load):
+            node_id = f"{path}/name:{expr.id}"
+            self._record(expr, node_id, "value_ref", name=expr.id)
+            return node_id
+
+        if isinstance(expr, py_ast.Constant):
+            node_id = f"{path}/constant:{_constant_debug(expr.value)}"
+            self._record(expr, node_id, "constant", detail=repr(expr.value))
+            return node_id
+
         for field_name, value in py_ast.iter_fields(expr):
             self._annotate_child_value(value, f"{path}/{field_name}")
         return None
@@ -606,10 +623,15 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         }
         self.splices_after: dict[SourceNodeId, list[DeltaSplice]] = {}
         self.splices_before: dict[SourceNodeId, list[DeltaSplice]] = {}
+        self.expr_replacements: dict[SourceNodeId, DeltaSplice] = {}
         for splice in patch.splices:
             producer_id = splice.cut.slot.producer_node_id
             consumer_id = splice.cut.slot.consumer_node_id
-            if splice.cut.placement == "before_consumer" and consumer_id is not None:
+            if splice.cut.placement == "replace_expr":
+                expr_id = splice.cut.slot.slot_node_id
+                if expr_id is not None:
+                    self.expr_replacements[expr_id] = splice
+            elif splice.cut.placement == "before_consumer" and consumer_id is not None:
                 self.splices_before.setdefault(consumer_id, []).append(splice)
             elif producer_id in self.drop_node_ids and consumer_id is not None:
                 self.splices_before.setdefault(consumer_id, []).append(splice)
@@ -651,6 +673,9 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         return node
 
     def visit_Call(self, node: py_ast.Call):
+        replacement = self._replacement_expr(node)
+        if replacement is not None:
+            return replacement
         node.func = self.visit(node.func)
         node.args = [self.visit(arg) for arg in node.args]
         node.keywords = [
@@ -692,6 +717,12 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         node.body = self._visit_stmt_list(node.body)
         node.orelse = self._visit_stmt_list(node.orelse)
         return node
+
+    def generic_visit(self, node: py_ast.AST):
+        replacement = self._replacement_expr(node)
+        if replacement is not None:
+            return replacement
+        return super().generic_visit(node)
 
     def _visit_stmt_list(self, body: list[py_ast.stmt]) -> list[py_ast.stmt]:
         new_body: list[py_ast.stmt] = []
@@ -740,6 +771,18 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 statements.append(py_ast.copy_location(instantiated, anchor))
         return statements
 
+    def _replacement_expr(self, node: py_ast.AST) -> py_ast.expr | None:
+        if not isinstance(node, py_ast.expr):
+            return None
+        node_id = get_source_expr_id(node)
+        if node_id is None:
+            return None
+        splice = self.expr_replacements.get(node_id)
+        if splice is None:
+            return None
+        replacement = _splice_replacement_expr(splice)
+        return py_ast.copy_location(replacement, node)
+
 
 class _FragmentBindingApplier(py_ast.NodeTransformer):
     def __init__(self, bindings: dict[str, py_ast.expr]) -> None:
@@ -752,6 +795,19 @@ class _FragmentBindingApplier(py_ast.NodeTransformer):
         if isinstance(replacement, py_ast.Name):
             replacement.ctx = copy.deepcopy(node.ctx)
         return py_ast.copy_location(replacement, node)
+
+
+def _splice_replacement_expr(splice: DeltaSplice) -> py_ast.expr:
+    if len(splice.fragment.statements) != 1:
+        raise ValueError("expression replacement splices must contain exactly one statement")
+    statement = copy.deepcopy(splice.fragment.statements[0])
+    if isinstance(statement, py_ast.Assign):
+        value = statement.value
+    elif isinstance(statement, py_ast.Return) and statement.value is not None:
+        value = statement.value
+    else:
+        raise ValueError("expression replacement splice must be an assignment or return")
+    return _FragmentBindingApplier(splice.bindings).visit(value)
 
 
 @dataclass(frozen=True)
@@ -1091,6 +1147,11 @@ def _target_debug(node: py_ast.AST) -> str:
         return py_ast.unparse(node)
     except Exception:  # noqa: BLE001 - debug fallback only.
         return type(node).__name__
+
+
+def _constant_debug(value: object) -> str:
+    rendered = repr(value)
+    return "".join(character if character.isalnum() else "_" for character in rendered).strip("_") or "value"
 
 
 def _call_name(node: py_ast.AST) -> str | None:

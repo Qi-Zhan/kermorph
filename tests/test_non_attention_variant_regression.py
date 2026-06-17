@@ -12,6 +12,7 @@ from kernmorph.pipeline import KernMorph
 
 NON_ATTENTION_SYNTHESIS_VARIANTS = (
     "matmul_bias_gelu",
+    "stencil_boundary_relu",
 )
 
 SOURCE_BOUNDARY_TASKS = (

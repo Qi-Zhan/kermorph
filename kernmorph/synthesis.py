@@ -150,6 +150,13 @@ class SynthesisConfig:
     max_candidates: int = 64
 
 
+_COMPOSE_SPLICES_PER_LOWERING = 24
+_MAX_SPLICES_PER_LOWERING = 64
+_COMPOSE_MAX_SPLICES = 6
+_COMPOSE_MAX_PATCHES = 128
+_COMPOSE_BEAM_SIZE = 256
+
+
 @dataclass(frozen=True)
 class _ReplacementSite:
     input_slot: SourceValueSlot
@@ -163,6 +170,22 @@ class _OutputTailSite:
     input_slot: SourceValueSlot
     output_name: str
     consumer_node_id: SourceNodeId
+
+
+@dataclass(frozen=True)
+class _LoweringSpliceGroup:
+    group_key: tuple[int, int]
+    lowering_index: int
+    lowering: DeltaLowering
+    computation: DeltaComputation
+    helper_function: ast.FunctionDef
+    splices: tuple[DeltaSplice, ...]
+
+
+@dataclass(frozen=True)
+class _SelectedSplice:
+    group: _LoweringSpliceGroup
+    splice: DeltaSplice
 
 
 class CandidateGenerator(Protocol):
@@ -358,10 +381,59 @@ def enumerate_synthesis_patches(
     del function_name
     source_bindings = build_source_binding_context(inputs.source_program, inputs.source_runtime.capture)
     source_values = build_source_value_graph(inputs.source_program)
+    groups, failures = _collect_splice_groups(inputs, source_bindings, source_values)
+    if not groups:
+        if failures:
+            raise UnsupportedSynthesisError(
+                "no source binding candidates for compiled delta; " + "; ".join(failures[:5])
+            )
+        return
+
+    yielded_signatures: set[str] = set()
+
+    for group in groups:
+        if not group.splices:
+            continue
+        patch = _patch_from_selection(
+            (_SelectedSplice(group, group.splices[0]),),
+            strategy="delta_helper_compiler",
+        )
+        signature = _patch_signature(patch)
+        yielded_signatures.add(signature)
+        yield patch
+
+    for patch in _enumerate_composed_patches(groups):
+        signature = _patch_signature(patch)
+        if signature in yielded_signatures:
+            continue
+        yielded_signatures.add(signature)
+        yield patch
+
+    for group in groups:
+        for splice in group.splices[1:]:
+            patch = _patch_from_selection(
+                (_SelectedSplice(group, splice),),
+                strategy="delta_helper_compiler",
+            )
+            signature = _patch_signature(patch)
+            if signature in yielded_signatures:
+                continue
+            yielded_signatures.add(signature)
+            yield patch
+
+
+def _collect_splice_groups(
+    inputs: SynthesisInputs,
+    source_bindings: SourceBindingContext,
+    source_values: SourceValueGraph,
+) -> tuple[list[_LoweringSpliceGroup], list[str]]:
+    groups: list[_LoweringSpliceGroup] = []
     failures: list[str] = []
-    any_yielded = False
+    emitted_target_outputs: set[str] = set()
     for lowering_index, lowering in enumerate(inputs.delta_lowerings):
         if lowering.loop_body is None:
+            continue
+        if lowering.region.target_output in emitted_target_outputs:
             continue
         try:
             computation = compile_loop_body_delta(lowering.loop_body)
@@ -371,80 +443,280 @@ def enumerate_synthesis_patches(
             failures.append(f"{lowering.region.target_output}: {exc}")
             continue
 
-        lowering_yielded = False
         branch_failures: list[str] = []
+        splices: list[DeltaSplice] = []
 
-        try:
-            for splice in _enumerate_replacement_delta_splices(
+        for enumerate_branch in (
+            lambda: _enumerate_replacement_delta_splices(
                 inputs,
                 source_bindings,
                 source_values,
                 computation,
                 lowering,
                 helper_name,
-            ):
-                lowering_yielded = True
-                any_yielded = True
-                yield SynthesisPatch(
-                    splices=(splice,),
-                    helper_functions=(helper_function,),
-                    kernel_arguments=splice.cut.slot.kernel_arguments,
-                    metadata={
-                        "strategy": "delta_helper_compiler",
-                        "delta_region": lowering.region.summary(),
-                        "delta_computation": computation.summary(),
-                    },
-                )
-        except UnsupportedSynthesisError as exc:
-            branch_failures.append(str(exc))
-
-        try:
-            for splice in _enumerate_output_tail_delta_splices(
+            ),
+            lambda: _enumerate_output_tail_delta_splices(
                 inputs,
                 source_bindings,
                 computation,
                 lowering,
                 helper_name,
-            ):
-                lowering_yielded = True
-                any_yielded = True
-                yield SynthesisPatch(
-                    splices=(splice,),
-                    helper_functions=(helper_function,),
-                    kernel_arguments=splice.cut.slot.kernel_arguments,
-                    metadata={
-                        "strategy": "delta_helper_compiler",
-                        "delta_region": lowering.region.summary(),
-                        "delta_computation": computation.summary(),
-                    },
-                )
-        except UnsupportedSynthesisError as exc:
-            branch_failures.append(str(exc))
+            ),
+            lambda: _enumerate_delta_splices(inputs, source_bindings, computation, lowering, helper_name),
+            lambda: _enumerate_expression_delta_splices(
+                inputs,
+                source_bindings,
+                source_values,
+                computation,
+                lowering,
+                helper_name,
+            ),
+            lambda: _enumerate_constant_replacement_splices(
+                inputs,
+                source_values,
+                computation,
+                lowering,
+            ),
+        ):
+            try:
+                for splice in enumerate_branch():
+                    if _append_unique_splice(splices, splice):
+                        if len(splices) >= _MAX_SPLICES_PER_LOWERING:
+                            break
+            except UnsupportedSynthesisError as exc:
+                branch_failures.append(str(exc))
+            if len(splices) >= _MAX_SPLICES_PER_LOWERING:
+                break
 
-        try:
-            for splice in _enumerate_delta_splices(inputs, source_bindings, computation, lowering, helper_name):
-                lowering_yielded = True
-                any_yielded = True
-                yield SynthesisPatch(
-                    splices=(splice,),
-                    helper_functions=(helper_function,),
-                    kernel_arguments=splice.cut.slot.kernel_arguments,
-                    metadata={
-                        "strategy": "delta_helper_compiler",
-                        "delta_region": lowering.region.summary(),
-                        "delta_computation": computation.summary(),
-                    },
+        if splices:
+            emitted_target_outputs.add(lowering.region.target_output)
+            if _all_constant_replacement_splices(splices):
+                for splice_index, splice in enumerate(splices, start=1):
+                    groups.append(
+                        _LoweringSpliceGroup(
+                            group_key=(lowering_index, splice_index),
+                            lowering_index=lowering_index,
+                            lowering=lowering,
+                            computation=computation,
+                            helper_function=helper_function,
+                            splices=(splice,),
+                        )
+                    )
+            else:
+                groups.append(
+                    _LoweringSpliceGroup(
+                        group_key=(lowering_index, 0),
+                        lowering_index=lowering_index,
+                        lowering=lowering,
+                        computation=computation,
+                        helper_function=helper_function,
+                        splices=tuple(splices),
+                    )
                 )
-        except UnsupportedSynthesisError as exc:
-            branch_failures.append(str(exc))
+            continue
 
-        if not lowering_yielded:
-            failures.append(
-                f"{lowering.region.target_output}: "
-                + (branch_failures[0] if branch_failures else "no source binding candidates for compiled delta")
-            )
-    if not any_yielded and failures:
-        raise UnsupportedSynthesisError("no source binding candidates for compiled delta; " + "; ".join(failures[:5]))
+        failures.append(
+            f"{lowering.region.target_output}: "
+            + (branch_failures[0] if branch_failures else "no source binding candidates for compiled delta")
+        )
+    return groups, failures
+
+
+def _all_constant_replacement_splices(splices: list[DeltaSplice]) -> bool:
+    return bool(splices) and all(splice.metadata.get("kind") == "compiled_delta_constant_replace" for splice in splices)
+
+
+def _append_unique_splice(splices: list[DeltaSplice], splice: DeltaSplice) -> bool:
+    signature = _splice_signature(splice)
+    if any(_splice_signature(existing) == signature for existing in splices):
+        return False
+    splices.append(splice)
+    return True
+
+
+def _enumerate_composed_patches(groups: list[_LoweringSpliceGroup]) -> Iterable[SynthesisPatch]:
+    usable_groups = [group for group in groups if group.splices]
+    if len(usable_groups) < 2:
+        return
+
+    beam: list[tuple[_SelectedSplice, ...]] = [()]
+    yielded = 0
+    yielded_signatures: set[str] = set()
+    for group in usable_groups:
+        next_beam: list[tuple[_SelectedSplice, ...]] = []
+        for selection in beam:
+            next_beam.append(selection)
+            if len(selection) >= _COMPOSE_MAX_SPLICES:
+                continue
+            for splice in group.splices[:_COMPOSE_SPLICES_PER_LOWERING]:
+                selected = _SelectedSplice(group, splice)
+                if not _selection_accepts(selection, selected):
+                    continue
+                next_beam.append((*selection, selected))
+        beam = _trim_composition_beam(next_beam)
+
+    for selection in _trim_composition_beam([selection for selection in beam if len(selection) >= 2]):
+        patch = _patch_from_selection(selection, strategy="delta_helper_composer")
+        signature = _patch_signature(patch)
+        if signature in yielded_signatures:
+            continue
+        yielded_signatures.add(signature)
+        yielded += 1
+        yield patch
+        if yielded >= _COMPOSE_MAX_PATCHES:
+            return
+
+
+def _trim_composition_beam(
+    beam: list[tuple[_SelectedSplice, ...]],
+) -> list[tuple[_SelectedSplice, ...]]:
+    seen: set[str] = set()
+    unique: list[tuple[_SelectedSplice, ...]] = []
+    for selection in sorted(beam, key=_selection_sort_key):
+        signature = _selection_signature(selection)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        unique.append(selection)
+        if len(unique) >= _COMPOSE_BEAM_SIZE:
+            break
+    return unique
+
+
+def _selection_sort_key(selection: tuple[_SelectedSplice, ...]) -> tuple[int, int, str]:
+    return (
+        -len(selection),
+        sum(selected.group.lowering_index for selected in selection),
+        _selection_signature(selection),
+    )
+
+
+def _selection_accepts(
+    selection: tuple[_SelectedSplice, ...],
+    candidate: _SelectedSplice,
+) -> bool:
+    if any(selected.group.group_key == candidate.group.group_key for selected in selection):
+        return False
+    return _splices_compatible(tuple(selected.splice for selected in selection), candidate.splice)
+
+
+def _splices_compatible(existing: tuple[DeltaSplice, ...], candidate: DeltaSplice) -> bool:
+    candidate_writes = _splice_write_keys(candidate)
+    candidate_replaces = _splice_expr_replace_keys(candidate)
+    candidate_drops = set(candidate.cut.dropped_node_ids)
+    for splice in existing:
+        if candidate_replaces & _splice_expr_replace_keys(splice):
+            return False
+        if candidate_drops & set(splice.cut.dropped_node_ids):
+            return False
+        if candidate_writes & _splice_write_keys(splice):
+            return False
+        if candidate_replaces & set(splice.cut.dropped_node_ids):
+            return False
+        if _splice_expr_replace_keys(splice) & candidate_drops:
+            return False
+    return True
+
+
+def _splice_write_keys(splice: DeltaSplice) -> set[tuple[str, SourceNodeId | None, SourceNodeId | None, str]]:
+    if splice.cut.placement == "replace_expr":
+        return set()
+    return {
+        (
+            splice.cut.placement,
+            splice.cut.slot.producer_node_id,
+            splice.cut.slot.consumer_node_id,
+            splice.fragment.output_name or splice.cut.slot.value_name,
+        )
+    }
+
+
+def _splice_expr_replace_keys(splice: DeltaSplice) -> set[SourceNodeId]:
+    if splice.cut.placement != "replace_expr" or splice.cut.slot.slot_node_id is None:
+        return set()
+    return {splice.cut.slot.slot_node_id}
+
+
+def _patch_from_selection(
+    selection: tuple[_SelectedSplice, ...],
+    strategy: str,
+) -> SynthesisPatch:
+    splices = tuple(selected.splice for selected in selection)
+    helper_functions = tuple(
+        _unique_helper_functions(
+            selected.group.helper_function
+            for selected in selection
+            if _splice_uses_helper(selected.splice)
+        )
+    )
+    kernel_arguments = _merge_kernel_arguments(
+        argument
+        for splice in splices
+        for argument in splice.cut.slot.kernel_arguments
+    )
+    if len(selection) == 1:
+        group = selection[0].group
+        metadata = {
+            "strategy": strategy,
+            "delta_region": group.lowering.region.summary(),
+            "delta_computation": group.computation.summary(),
+        }
+    else:
+        metadata = {
+            "strategy": strategy,
+            "delta_regions": [selected.group.lowering.region.summary() for selected in selection],
+            "delta_computations": [selected.group.computation.summary() for selected in selection],
+        }
+    return SynthesisPatch(
+        splices=splices,
+        helper_functions=helper_functions,
+        kernel_arguments=kernel_arguments,
+        metadata=metadata,
+    )
+
+
+def _splice_uses_helper(splice: DeltaSplice) -> bool:
+    return bool(splice.metadata.get("uses_helper", True))
+
+
+def _unique_helper_functions(functions: Iterable[ast.FunctionDef]) -> Iterable[ast.FunctionDef]:
+    seen: set[str] = set()
+    for function in functions:
+        if function.name in seen:
+            continue
+        seen.add(function.name)
+        yield function
+
+
+def _merge_kernel_arguments(arguments: Iterable[KernelArgument]) -> tuple[KernelArgument, ...]:
+    merged: list[KernelArgument] = []
+    seen: set[tuple[str, str, str]] = set()
+    for argument in arguments:
+        key = (
+            argument.kernel_name,
+            argument.arg_name,
+            ast.dump(argument.source_expr, include_attributes=False),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(argument)
+    return tuple(merged)
+
+
+def _selection_signature(selection: tuple[_SelectedSplice, ...]) -> str:
+    return "|".join(
+        f"{selected.group.group_key}:{_splice_signature(selected.splice)}"
+        for selected in selection
+    )
+
+
+def _patch_signature(patch: SynthesisPatch) -> str:
+    return repr(patch.summary())
+
+
+def _splice_signature(splice: DeltaSplice) -> str:
+    return repr(splice.summary())
 
 
 def _enumerate_delta_splices(
@@ -478,6 +750,83 @@ def _enumerate_delta_splices(
         raise UnsupportedSynthesisError(
             "no source binding candidates for compiled delta; " + "; ".join(failures[:5])
         )
+
+
+def _enumerate_expression_delta_splices(
+    inputs: SynthesisInputs,
+    source_bindings: SourceBindingContext,
+    source_values: SourceValueGraph,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+) -> Iterable[DeltaSplice]:
+    if lowering.region.kind != "insertion":
+        return
+
+    failures: list[str] = []
+    yielded = False
+    seen: set[tuple[SourceNodeId | None, str]] = set()
+    for base_slot in _source_slot_candidates(inputs, computation, lowering):
+        source_info = inputs.source_program.source_map.get(base_slot.producer_node_id)
+        if source_info is None:
+            continue
+        for slot in source_values.expression_slots_for_function(source_info.function_name):
+            key = (
+                slot.slot_node_id,
+                ast.dump(_slot_value_expr(slot), include_attributes=False),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                for index_bindings in _index_binding_candidates(
+                    inputs,
+                    source_bindings,
+                    computation,
+                    lowering,
+                    slot,
+                ):
+                    load_bindings = _load_bindings_for_slot(inputs, computation, lowering, slot, index_bindings)
+                    bindings = {**load_bindings, **index_bindings}
+                    yielded = True
+                    yield _build_expression_delta_splice(computation, lowering, helper_name, slot, bindings)
+            except UnsupportedSynthesisError as exc:
+                failures.append(f"{slot.value_name}@{slot.slot_node_id}: {exc}")
+                continue
+    if not yielded and failures:
+        raise UnsupportedSynthesisError(
+            "no source expression binding candidates for compiled delta; " + "; ".join(failures[:5])
+        )
+
+
+def _enumerate_constant_replacement_splices(
+    inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+) -> Iterable[DeltaSplice]:
+    target_constants = _small_integer_constants_in_delta(computation)
+    if not target_constants:
+        return
+
+    yielded = False
+    seen: set[tuple[SourceNodeId | None, int, int]] = set()
+    for function_name in sorted(inputs.source_program.kernels):
+        for slot in source_values.expression_slots_for_function(function_name):
+            source_value = _constant_slot_value(slot)
+            if source_value is None or source_value == 0:
+                continue
+            for target_value in target_constants:
+                if target_value == source_value:
+                    continue
+                key = (slot.slot_node_id, source_value, target_value)
+                if key in seen:
+                    continue
+                seen.add(key)
+                yielded = True
+                yield _build_constant_replacement_splice(lowering, slot, target_value)
+    if not yielded:
+        raise UnsupportedSynthesisError("no source integer constants available for compiled delta constants")
 
 
 def _enumerate_replacement_delta_splices(
@@ -815,6 +1164,71 @@ def _build_delta_splice(
     )
 
 
+def _build_expression_delta_splice(
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+    slot: SourceValueSlot,
+    bindings: dict[str, ast.expr],
+) -> DeltaSplice:
+    helper_args = [
+        ast.Name(id=placeholder, ctx=ast.Load())
+        for placeholder in _helper_parameter_names(computation)
+    ]
+
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Call(
+            func=ast.Name(id=helper_name, ctx=ast.Load()),
+            args=helper_args,
+            keywords=[],
+        ),
+    )
+    fragment = DeltaFragment(statements=(statement,), output_name=None)
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=slot,
+            input_holes=tuple(_source_holes_for_bindings(slot, computation)),
+            placement="replace_expr",
+        ),
+        fragment=fragment,
+        bindings=dict(bindings),
+        metadata={
+            "kind": "compiled_delta_expression_replace",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "helper": helper_name,
+        },
+    )
+
+
+def _build_constant_replacement_splice(
+    lowering: DeltaLowering,
+    slot: SourceValueSlot,
+    target_value: int,
+) -> DeltaSplice:
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Constant(value=target_value),
+    )
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=slot,
+            placement="replace_expr",
+        ),
+        fragment=DeltaFragment(statements=(statement,), output_name=None),
+        bindings={},
+        metadata={
+            "kind": "compiled_delta_constant_replace",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "source_value": slot.value_name,
+            "target_value": target_value,
+            "uses_helper": False,
+        },
+    )
+
+
 def _compile_delta_helper_function(helper_name: str, computation: DeltaComputation) -> ast.FunctionDef:
     parameter_names = _helper_parameter_names(computation)
     bindings = {name: ast.Name(id=name, ctx=ast.Load()) for name in parameter_names}
@@ -1069,6 +1483,39 @@ def _slot_value_expr(slot: SourceValueSlot) -> ast.expr:
     if slot.value_expr is not None:
         return copy.deepcopy(slot.value_expr)
     return ast.Name(id=slot.value_name, ctx=ast.Load())
+
+
+def _constant_slot_value(slot: SourceValueSlot) -> int | None:
+    if slot.slot_node_id is not None and "/call:" in slot.slot_node_id:
+        return None
+    expr = slot.value_expr
+    if not isinstance(expr, ast.Constant):
+        return None
+    value = expr.value
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if abs(value) > 8:
+        return None
+    return value
+
+
+def _small_integer_constants_in_delta(computation: DeltaComputation) -> tuple[int, ...]:
+    constants: set[int] = set()
+
+    def visit(value: DeltaExpr | object) -> None:
+        if isinstance(value, DeltaExpr):
+            for arg in value.args:
+                visit(arg)
+            return
+        if isinstance(value, bool) or not isinstance(value, int):
+            return
+        if value == 0 or abs(value) > 8:
+            return
+        constants.add(value)
+
+    visit(computation.store_index)
+    visit(computation.value)
+    return tuple(sorted(constants, key=lambda item: (abs(item), item)))
 
 
 def _slot_rank_is_compatible(

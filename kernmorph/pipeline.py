@@ -9,7 +9,15 @@ import torch
 
 from benchmarks.lib.config import REPO_ROOT
 from kernmorph.correspondence import ExecutionCorrespondence, infer_execution_correspondence
-from kernmorph.delta_region import DeltaLowering, DeltaRegion, DeltaSubgraph, build_delta_subgraph, find_replacement_regions
+from kernmorph.delta_region import (
+    DeltaLowering,
+    DeltaRegion,
+    DeltaSubgraph,
+    UnsupportedViewLoweringError,
+    build_delta_subgraph,
+    find_replacement_regions,
+    lower_view_subgraph_to_loop_body,
+)
 from kernmorph.fx_export import TaskFxGraphs, diff_task_fx_graphs, export_task_graphs, make_example_inputs
 from kernmorph.fx_values import FxValueCapture, FxValueSnapshot, capture_fx_values
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
@@ -313,6 +321,25 @@ def _lower_delta_region(
     compile_device = torch.device("cuda") if torch.cuda.is_available() else None
     subgraph = build_delta_subgraph(target_graph_module, region, compile_device=compile_device)
     placeholder_inputs = _placeholder_inputs(subgraph, target_fx_values, compile_device)
+
+    try:
+        view_loop_body = lower_view_subgraph_to_loop_body(subgraph)
+    except UnsupportedViewLoweringError as exc:
+        return DeltaLowering(
+            region=region,
+            subgraph=subgraph,
+            placeholder_inputs=placeholder_inputs,
+            status="unavailable",
+            reason=str(exc),
+        )
+    if view_loop_body is not None:
+        return DeltaLowering(
+            region=region,
+            subgraph=subgraph,
+            placeholder_inputs=placeholder_inputs,
+            loop_body=view_loop_body,
+            status="available",
+        )
 
     if not torch.cuda.is_available():
         return DeltaLowering(

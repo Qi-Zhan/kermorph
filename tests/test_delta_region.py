@@ -1,6 +1,6 @@
 import torch
 
-from kernmorph.delta_region import find_replacement_regions
+from kernmorph.delta_region import DeltaRegion, build_delta_subgraph, find_replacement_regions, lower_view_subgraph_to_loop_body
 from kernmorph.graph_diff import diff_fx_graphs
 
 
@@ -70,3 +70,47 @@ def test_find_output_tail_region_for_epilogue():
     assert region.target_consumer_role == "arg:0"
     assert region.target_consumer_op == "output"
     assert region.target_nodes == ("mul", "add", "gelu")
+
+
+def test_lower_slice_view_subgraph_to_affine_loop_body():
+    class Target(torch.nn.Module):
+        def forward(self, x):
+            return x[:, 2:]
+
+    x = torch.randn(4, 8)
+    graph_module = _export(Target(), x)
+    slice_nodes = [
+        node
+        for node in graph_module.graph.nodes
+        if node.op == "call_function" and str(node.target) == "aten.slice.Tensor"
+    ]
+    assert len(slice_nodes) >= 1
+    output_node = slice_nodes[-1]
+    anchor_node = output_node.args[0]
+    assert isinstance(anchor_node, torch.fx.Node)
+
+    subgraph = build_delta_subgraph(
+        graph_module,
+        DeltaRegion(
+            kind="replacement",
+            source_anchor=anchor_node.name,
+            target_anchor=anchor_node.name,
+            source_consumer="copy_",
+            target_consumer="copy_",
+            target_output=output_node.name,
+            target_consumer_role="arg:1",
+            target_consumer_op="aten::copy_",
+            target_nodes=(output_node.name,),
+        ),
+    )
+
+    loop_body = lower_view_subgraph_to_loop_body(subgraph)
+
+    assert loop_body is not None
+    assert loop_body.var_ranges == {"p0": "4", "p1": "6"}
+    assert loop_body.index_defs == {
+        "index0": "6*p0 + p1",
+        "index1": "8*p0 + p1 + 2",
+    }
+    assert loop_body.input_buffers[0].buffer_name == "arg0_1"
+    assert loop_body.input_buffers[0].graph_arg_index == 0

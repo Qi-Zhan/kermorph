@@ -73,3 +73,37 @@ def _outer(q, k, sm_scale, BLOCK: tl.constexpr):
     }
 
     assert "sm_scale" in rendered
+
+
+def test_source_value_graph_enumerates_kernel_expression_slots(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, out, n, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    valid = offsets < n
+    left_offsets = offsets - 1
+    left = tl.load(x + left_offsets, mask=valid, other=0.0)
+    tl.store(out + offsets, left, mask=valid)
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    graph = build_source_value_graph(source_program)
+
+    rendered = {
+        ast.unparse(ast.fix_missing_locations(slot.value_expr))
+        for slot in graph.expression_slots_for_function("_kernel")
+        if slot.value_expr is not None
+    }
+
+    assert "offsets - 1" in rendered
+    assert "x + left_offsets" in rendered
+    assert "out + offsets" in rendered
+    assert "left" in rendered
+    assert "tl.store(out + offsets, left, mask=valid)" not in rendered
