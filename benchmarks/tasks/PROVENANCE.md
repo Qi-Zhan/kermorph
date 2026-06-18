@@ -74,7 +74,7 @@ benchmark shape outside attention. Their current source lineage is:
 | --- | --- | --- | --- |
 | `matmul_bias_gelu` | `matmul` | Triton matrix multiplication tutorial: <https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html> | `source.py` header is "Matrix Multiplication" and keeps tutorial prose. |
 | `softmax_masked_log` | `softmax` | Triton fused softmax tutorial: <https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html> | `source.py` header is "Fused Softmax" and keeps tutorial prose. |
-| `layernorm_rmsnorm` | `normalization` | Triton layer normalization tutorial: <https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html> | `source.py` header is "Layer Normalization" and keeps tutorial prose. |
+| `rmsnorm_residual_affine` | `normalization` | Task-local Triton RMSNorm source program. | No external tutorial header is present in `source.py`. |
 | `moe_grouped_gemm_gate` | `moe` | Triton grouped GEMM tutorial lineage: <https://triton-lang.org/main/getting-started/tutorials/08-grouped-gemm.html> | `source.py` header is "Group GEMM" and includes the NVIDIA copyright/license block. |
 | `quant_gemm_per_channel` | `quantized_gemm` | Triton block-scaled matmul tutorial lineage: <https://triton-lang.org/main/getting-started/tutorials/10-block-scaled-matmul.html> | `source.py` header is "Block Scaled Matrix Multiplication" and keeps tutorial prose. |
 | `embedding_position_pool` | `embedding` | Task-local Triton source program. | No external tutorial header is present in `source.py`; `README.md` marks it task-local. |

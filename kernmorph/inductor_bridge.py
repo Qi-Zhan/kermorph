@@ -267,6 +267,13 @@ def _expr_from_call_method(node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -
 
 
 def _expr_from_call_function(node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> Any:
+    if node.target is operator.getitem:
+        base = _resolve_arg(node.args[0], env)
+        index = _resolve_arg(node.args[1], env)
+        if isinstance(base, (tuple, list)) and isinstance(index, int):
+            return base[index]
+        return InductorExpr("getitem", (base, index))
+
     target_to_op = {
         operator.le: "le",
         operator.lt: "lt",

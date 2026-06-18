@@ -25,7 +25,7 @@ from kernmorph.delta_semantics import (
     compile_loop_body_delta,
 )
 from kernmorph.correspondence import ExecutionCorrespondence
-from kernmorph.inductor_bridge import InductorExpr, InductorLoopBody
+from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody, InductorProgram
 from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
@@ -438,11 +438,34 @@ def _collect_splice_groups(
         if lowering.region.target_output in emitted_target_outputs:
             continue
         if lowering.loop_body is None and lowering.loop_program is not None:
+            loop_program_failures: list[str] = []
+            try:
+                splices = tuple(_enumerate_source_kernel_loop_program_splices(inputs, lowering))
+            except UnsupportedSynthesisError as exc:
+                loop_program_failures.append(str(exc))
+                splices = ()
+            if splices:
+                groups.append(
+                    _LoweringSpliceGroup(
+                        group_key=(lowering_index, 0),
+                        lowering_index=lowering_index,
+                        lowering=lowering,
+                        computation=None,
+                        helper_functions=(),
+                        splices=splices,
+                    )
+                )
+                emitted_target_outputs.add(lowering.region.target_output)
+                continue
             try:
                 helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
                 helper_functions, splice = _compile_wrapper_helper_splice(inputs, lowering, helper_name)
             except UnsupportedSynthesisError as exc:
-                failures.append(f"{lowering.region.target_output}: {exc}")
+                loop_program_failures.append(str(exc))
+                failures.append(
+                    f"{lowering.region.target_output}: "
+                    + "; ".join(loop_program_failures[:3])
+                )
                 continue
             groups.append(
                 _LoweringSpliceGroup(
@@ -1319,7 +1342,7 @@ class _ReductionKernelSpec:
     source_arg_count: int
     input_buffer_args: dict[str, str]
     input_buffer_shapes: dict[str, tuple[int, ...]]
-    source_producer: "_SourceProducerSpec"
+    source_producer: "_SourceProducerSpec | None"
     reductions: tuple[InductorLoopBody, ...]
     final_stage: InductorLoopBody
 
@@ -1351,8 +1374,889 @@ class _TritonStageContext:
     symbols: dict[str, _StageSymbol]
     input_buffer_args: dict[str, str]
     input_buffer_shapes: dict[str, tuple[int, ...]]
-    source_producer: _SourceProducerSpec
+    source_producer: _SourceProducerSpec | None
     accumulator_names: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _RowVectorKernelContract:
+    kernel_name: str
+    row_name: str
+    vector_name: str
+    mask_name: str
+    extent_name: str
+    anchor_node_id: SourceNodeId
+    drop_node_ids: tuple[SourceNodeId, ...]
+    rank2_offset: ast.expr
+    rank1_offset: ast.expr | None
+    store_pointer: ast.expr
+    store_keywords: tuple[ast.keyword, ...]
+
+
+@dataclass(frozen=True)
+class _SourceKernelInputBinding:
+    buffer_name: str
+    arg_name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    offset: ast.expr
+    mask: ast.expr
+    kernel_argument: KernelArgument | None = None
+
+
+@dataclass(frozen=True)
+class _SourceKernelPatchContext:
+    symbols: dict[str, _StageSymbol]
+    input_values: dict[str, str]
+    accumulator_names: dict[str, str]
+    extent_name: str
+    extent_value: int
+    scalar_literal_bindings: dict[tuple[str, object], str]
+    online_softmax_max_name: str | None = None
+
+
+def _enumerate_source_kernel_loop_program_splices(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+) -> Iterable[DeltaSplice]:
+    if lowering.region.kind != "output" or lowering.loop_program is None:
+        return
+
+    contract = _row_vector_source_kernel_contract(inputs)
+    statements, kernel_arguments = _compile_source_kernel_loop_program_statements(inputs, lowering, contract)
+    yield DeltaSplice(
+        cut=SourceCut(
+            slot=SourceValueSlot(
+                producer_node_id=contract.anchor_node_id,
+                value_name="__kernmorph_source_kernel_body",
+                kernel_arguments=kernel_arguments,
+            ),
+            dropped_node_ids=contract.drop_node_ids,
+        ),
+        fragment=DeltaFragment(statements=statements, output_name=None),
+        bindings={},
+        metadata={
+            "kind": "compiled_delta_source_kernel_loop_program",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "uses_helper": False,
+        },
+    )
+
+
+def _row_vector_source_kernel_contract(inputs: SynthesisInputs) -> _RowVectorKernelContract:
+    launched = [kernel for kernel in inputs.source_program.kernels.values() if kernel.launched_from_entrypoint]
+    if len(launched) != 1:
+        raise UnsupportedSynthesisError(
+            f"source-kernel LoopProgram backend requires one launched Triton kernel, got {len(launched)}"
+        )
+    kernel = launched[0]
+    for block, row_hint in _row_vector_statement_blocks(kernel.node.body):
+        contract = _row_vector_contract_for_block(kernel.name, block, row_hint)
+        if contract is not None:
+            return contract
+    raise UnsupportedSynthesisError("source-kernel LoopProgram backend cannot find a row-vector kernel body")
+
+
+def _row_vector_contract_for_block(
+    kernel_name: str,
+    body: list[ast.stmt],
+    row_hint: str | None,
+) -> _RowVectorKernelContract | None:
+    row_name = row_hint or _assigned_call_result(body, "tl.program_id", expected_arg=0)
+    if row_name is None:
+        return None
+    vector_name = _assigned_call_result(body, "tl.arange")
+    if vector_name is None:
+        return None
+
+    mask_index, mask_name, extent_name = _row_vector_mask_assignment(body, vector_name)
+    if mask_index is None or mask_name is None or extent_name is None:
+        return None
+    anchor_node_id = get_source_node_id(body[mask_index])
+    if anchor_node_id is None:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend mask has no source node id")
+
+    rank2_offset = _first_load_offset_with_names_in_block(body, {row_name, vector_name})
+    rank1_offset = _first_load_offset_with_names_in_block(body, {vector_name}, forbidden_names={row_name})
+    if rank2_offset is None:
+        return None
+
+    store = _first_store_with_resolved_pointer(body)
+    if store is None:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend cannot find tl.store")
+    store_call, store_pointer = store
+
+    drop_node_ids = tuple(
+        node_id
+        for stmt in body[mask_index + 1 :]
+        if (node_id := get_source_node_id(stmt)) is not None
+    )
+    if not drop_node_ids:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend has no source body to replace")
+
+    return _RowVectorKernelContract(
+        kernel_name=kernel_name,
+        row_name=row_name,
+        vector_name=vector_name,
+        mask_name=mask_name,
+        extent_name=extent_name,
+        anchor_node_id=anchor_node_id,
+        drop_node_ids=drop_node_ids,
+        rank2_offset=copy.deepcopy(rank2_offset),
+        rank1_offset=copy.deepcopy(rank1_offset) if rank1_offset is not None else None,
+        store_pointer=copy.deepcopy(store_pointer),
+        store_keywords=tuple(copy.deepcopy(keyword) for keyword in store_call.keywords),
+    )
+
+
+def _compile_source_kernel_loop_program_statements(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    contract: _RowVectorKernelContract,
+) -> tuple[tuple[ast.stmt, ...], tuple[KernelArgument, ...]]:
+    if lowering.loop_program is None:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend requires a LoopProgram")
+    reductions = lowering.loop_program.reduction_stages
+    pointwise = lowering.loop_program.pointwise_stages
+    if not reductions:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend requires a reduction stage")
+    if len(pointwise) != 1:
+        raise UnsupportedSynthesisError(
+            f"source-kernel LoopProgram backend requires one final pointwise stage, got {len(pointwise)}"
+        )
+    final_stage = pointwise[0]
+    if len(final_stage.var_ranges) != 2:
+        raise UnsupportedSynthesisError(
+            f"source-kernel LoopProgram backend requires rank-2 final stage, got {final_stage.var_ranges}"
+        )
+    for stage in reductions:
+        _validate_source_kernel_reduction_stage(stage)
+    _validate_row_vector_loop_program_axes(reductions, final_stage)
+
+    input_bindings = _source_kernel_input_bindings(inputs, lowering, contract)
+    input_value_names = {binding.buffer_name: f"__km_in_{_identifier_suffix(binding.buffer_name)}" for binding in input_bindings}
+    accumulator_names = {stage.store_buffer: f"__km_acc_{_identifier_suffix(stage.store_buffer)}" for stage in reductions}
+    extent_value = _source_kernel_extent_value(lowering)
+    scalar_literal_bindings = _source_kernel_scalar_literal_bindings(inputs, contract)
+    statements: list[ast.stmt] = []
+
+    for binding in input_bindings:
+        statements.append(
+            ast.Assign(
+                targets=[ast.Name(id=input_value_names[binding.buffer_name], ctx=ast.Store())],
+                value=_source_kernel_load_expr(binding),
+            )
+        )
+
+    online_softmax_max_name: str | None = None
+    for stage in reductions:
+        context = _source_kernel_patch_context(
+            stage,
+            final_stage,
+            contract,
+            input_value_names,
+            accumulator_names,
+            extent_value,
+            scalar_literal_bindings,
+            online_softmax_max_name,
+        )
+        statements.append(
+            ast.Assign(
+                targets=[ast.Name(id=accumulator_names[stage.store_buffer], ctx=ast.Store())],
+                value=_source_kernel_expr_to_ast(stage.store_value, context),
+            )
+        )
+        if _is_online_softmax_reduce_getitem(stage.store_value, 0):
+            online_softmax_max_name = accumulator_names[stage.store_buffer]
+
+    final_context = _source_kernel_patch_context(
+        final_stage,
+        final_stage,
+        contract,
+        input_value_names,
+        accumulator_names,
+        extent_value,
+        scalar_literal_bindings,
+        online_softmax_max_name,
+    )
+    statements.append(
+        ast.Assign(
+            targets=[ast.Name(id="__km_result", ctx=ast.Store())],
+            value=_source_kernel_expr_to_ast(final_stage.store_value, final_context),
+        )
+    )
+    statements.append(
+        ast.Expr(
+            value=ast.Call(
+                func=_parse_expr("tl.store"),
+                args=[copy.deepcopy(contract.store_pointer), ast.Name(id="__km_result", ctx=ast.Load())],
+                keywords=tuple(copy.deepcopy(keyword) for keyword in contract.store_keywords),
+            )
+        )
+    )
+    return tuple(statements), tuple(
+        binding.kernel_argument for binding in input_bindings if binding.kernel_argument is not None
+    )
+
+
+def _validate_row_vector_loop_program_axes(
+    reductions: tuple[InductorLoopBody, ...],
+    final_stage: InductorLoopBody,
+) -> None:
+    final_symbols = sorted(final_stage.var_ranges, key=_symbol_sort_key)
+    if len(final_symbols) != 2:
+        raise UnsupportedSynthesisError(f"source-kernel LoopProgram backend requires two final symbols, got {final_symbols}")
+    output_extent = final_stage.var_ranges[final_symbols[1]]
+    for stage in reductions:
+        roles = _stage_symbol_roles(stage, final_stage)
+        reduce_symbols = [symbol for symbol, role in roles.items() if role == "reduce"]
+        if len(reduce_symbols) != 1:
+            raise UnsupportedSynthesisError(f"source-kernel LoopProgram backend requires one reduce axis, got {roles}")
+        if stage.var_ranges[reduce_symbols[0]] != output_extent:
+            raise UnsupportedSynthesisError(
+                "source-kernel LoopProgram backend requires reduce extent to match output vector extent"
+            )
+
+
+def _source_kernel_input_bindings(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    contract: _RowVectorKernelContract,
+) -> tuple[_SourceKernelInputBinding, ...]:
+    if not lowering.placeholder_inputs:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend has no placeholder values")
+    external_arg_by_index = _entrypoint_arg_names_for_delta_placeholders(inputs, lowering)
+    existing_params = _existing_source_kernel_input_params(inputs, contract)
+    kernel_arg_names = set(_kernel_parameter_names(inputs, contract.kernel_name))
+    kernel_arg_names.update(_kernel_local_names(inputs, contract.kernel_name))
+
+    bindings: list[_SourceKernelInputBinding] = []
+    seen_buffers: set[str] = set()
+    for input_buffer in _loop_program_input_buffers(lowering.loop_program):
+        if input_buffer.buffer_name in seen_buffers:
+            continue
+        seen_buffers.add(input_buffer.buffer_name)
+        if input_buffer.graph_arg_index >= len(external_arg_by_index):
+            raise UnsupportedSynthesisError(
+                f"source-kernel LoopProgram backend cannot bind graph arg {input_buffer.graph_arg_index}"
+            )
+        external_arg = external_arg_by_index[input_buffer.graph_arg_index]
+        shape = tuple(int(dim) for dim in lowering.placeholder_inputs[input_buffer.graph_arg_index].shape)
+        if len(shape) == 2:
+            offset = copy.deepcopy(contract.rank2_offset)
+        elif len(shape) == 1:
+            if contract.rank1_offset is None:
+                raise UnsupportedSynthesisError("source-kernel LoopProgram backend cannot infer rank-1 source load offset")
+            offset = copy.deepcopy(contract.rank1_offset)
+        else:
+            raise UnsupportedSynthesisError(f"source-kernel LoopProgram backend only supports rank-1/2 inputs, got {shape}")
+
+        existing_param = existing_params.get(external_arg)
+        if existing_param is not None:
+            arg_name = existing_param
+            kernel_argument = None
+        else:
+            arg_name = _unique_kernel_arg_name(external_arg, kernel_arg_names)
+            kernel_arg_names.add(arg_name)
+            kernel_argument = KernelArgument(
+                kernel_name=contract.kernel_name,
+                arg_name=arg_name,
+                source_expr=ast.Name(id=external_arg, ctx=ast.Load()),
+            )
+        bindings.append(
+            _SourceKernelInputBinding(
+                buffer_name=input_buffer.buffer_name,
+                arg_name=arg_name,
+                shape=shape,
+                dtype=lowering.placeholder_inputs[input_buffer.graph_arg_index].dtype,
+                offset=offset,
+                mask=ast.Name(id=contract.mask_name, ctx=ast.Load()),
+                kernel_argument=kernel_argument,
+            )
+        )
+    return tuple(bindings)
+
+
+def _loop_program_input_buffers(loop_program) -> tuple[InductorInputBuffer, ...]:
+    buffers: list[InductorInputBuffer] = []
+    seen: set[str] = set()
+    for stage in loop_program.stages:
+        for input_buffer in stage.input_buffers:
+            if input_buffer.buffer_name in seen:
+                continue
+            seen.add(input_buffer.buffer_name)
+            buffers.append(input_buffer)
+    return tuple(sorted(buffers, key=lambda item: item.graph_arg_index))
+
+
+def _existing_source_kernel_input_params(
+    inputs: SynthesisInputs,
+    contract: _RowVectorKernelContract,
+) -> dict[str, str]:
+    entrypoint = inputs.source_program.functions.get("run_kernmorph_source")
+    kernel = inputs.source_program.kernels.get(contract.kernel_name)
+    if entrypoint is None or kernel is None:
+        return {}
+    launch = _first_launch_call(entrypoint.node.body, contract.kernel_name)
+    if launch is None:
+        return {}
+
+    load_roots = _kernel_load_root_names(kernel.node)
+    parameter_names = _positional_arg_names(kernel.node)
+    dependency_env = _entrypoint_dependencies_before_launch(entrypoint.node.body, launch)
+    result: dict[str, str] = {}
+    for parameter, actual in zip(parameter_names, launch.args, strict=False):
+        if parameter not in load_roots:
+            continue
+        deps = _expr_dependencies(actual, dependency_env)
+        for dep in sorted(deps):
+            result.setdefault(dep, parameter)
+    return result
+
+
+def _kernel_parameter_names(inputs: SynthesisInputs, kernel_name: str) -> tuple[str, ...]:
+    kernel = inputs.source_program.kernels.get(kernel_name)
+    if kernel is None:
+        return ()
+    return tuple(_positional_arg_names(kernel.node))
+
+
+def _kernel_local_names(inputs: SynthesisInputs, kernel_name: str) -> set[str]:
+    kernel = inputs.source_program.kernels.get(kernel_name)
+    if kernel is None:
+        return set()
+    names: set[str] = set()
+    for node in ast.walk(kernel.node):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+    return names
+
+
+def _positional_arg_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    return [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+
+
+def _entrypoint_dependencies_before_launch(
+    statements: list[ast.stmt],
+    launch: ast.Call,
+) -> dict[str, set[str]]:
+    env: dict[str, set[str]] = {}
+    for stmt in statements:
+        if any(node is launch for node in ast.walk(stmt)):
+            break
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = stmt.value
+        if value is None:
+            continue
+        deps = _expr_dependencies(value, env)
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+        for target in targets:
+            for name in _target_names(target):
+                env[name] = set(deps) or {name}
+    return env
+
+
+def _expr_dependencies(expr: ast.AST, env: dict[str, set[str]]) -> set[str]:
+    deps: set[str] = set()
+    for name in _loaded_name_ids(expr):
+        deps.update(env.get(name, {name}))
+    return deps
+
+
+def _kernel_load_root_names(kernel: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    roots: set[str] = set()
+    for block, _ in _row_vector_statement_blocks(kernel.body):
+        env: dict[str, ast.expr] = {}
+        for stmt in block:
+            for call in _calls_named(stmt, "tl.load"):
+                if not call.args:
+                    continue
+                pointer = _resolve_expr_aliases(call.args[0], env)
+                root = _pointer_root_name(pointer)
+                if root is not None:
+                    roots.add(root)
+            _update_simple_assignment_env(env, stmt)
+    return roots
+
+
+def _unique_kernel_arg_name(name: str, existing: set[str]) -> str:
+    candidate = name
+    index = 0
+    while candidate in existing:
+        index += 1
+        candidate = f"{name}_{index}"
+    return candidate
+
+
+def _source_kernel_extent_value(lowering: DeltaLowering) -> int:
+    pointwise = lowering.loop_program.pointwise_stages if lowering.loop_program is not None else ()
+    if len(pointwise) != 1:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend cannot infer extent value")
+    final_symbols = sorted(pointwise[0].var_ranges, key=_symbol_sort_key)
+    if len(final_symbols) != 2:
+        raise UnsupportedSynthesisError("source-kernel LoopProgram backend cannot infer vector extent value")
+    return int(pointwise[0].var_ranges[final_symbols[1]])
+
+
+def _source_kernel_load_expr(binding: _SourceKernelInputBinding) -> ast.expr:
+    other: ast.expr = ast.Constant(value=False) if binding.dtype is torch.bool else ast.Constant(value=0.0)
+    load = ast.Call(
+        func=_parse_expr("tl.load"),
+        args=[
+            ast.BinOp(
+                left=ast.Name(id=binding.arg_name, ctx=ast.Load()),
+                op=ast.Add(),
+                right=copy.deepcopy(binding.offset),
+            )
+        ],
+        keywords=[
+            ast.keyword(arg="mask", value=copy.deepcopy(binding.mask)),
+            ast.keyword(arg="other", value=other),
+        ],
+    )
+    if binding.dtype is torch.bool:
+        return load
+    return ast.Call(
+        func=ast.Attribute(value=load, attr="to", ctx=ast.Load()),
+        args=[_parse_expr("tl.float32")],
+        keywords=[],
+    )
+
+
+def _source_kernel_patch_context(
+    stage: InductorLoopBody,
+    final_stage: InductorLoopBody,
+    contract: _RowVectorKernelContract,
+    input_values: dict[str, str],
+    accumulator_names: dict[str, str],
+    extent_value: int,
+    scalar_literal_bindings: dict[tuple[str, object], str],
+    online_softmax_max_name: str | None,
+) -> _SourceKernelPatchContext:
+    roles = _stage_symbol_roles(stage, final_stage)
+    symbols: dict[str, _StageSymbol] = {}
+    for symbol, role in roles.items():
+        if role == "batch":
+            symbols[symbol] = _StageSymbol(ast.Name(id=contract.row_name, ctx=ast.Load()), None, role)
+        elif role in {"inner", "reduce"}:
+            symbols[symbol] = _StageSymbol(
+                ast.Name(id=contract.vector_name, ctx=ast.Load()),
+                ast.Name(id=contract.mask_name, ctx=ast.Load()),
+                role,
+            )
+        else:
+            raise UnsupportedSynthesisError(f"unsupported source-kernel axis role: {role}")
+    return _SourceKernelPatchContext(
+        symbols=symbols,
+        input_values=input_values,
+        accumulator_names=accumulator_names,
+        extent_name=contract.extent_name,
+        extent_value=extent_value,
+        scalar_literal_bindings=scalar_literal_bindings,
+        online_softmax_max_name=online_softmax_max_name,
+    )
+
+
+def _source_kernel_expr_to_ast(expr: InductorExpr | object, context: _SourceKernelPatchContext) -> ast.expr:
+    if not isinstance(expr, InductorExpr):
+        return _source_kernel_literal_expr(expr, context)
+    if expr.op == "constant" and len(expr.args) == 1:
+        return _source_kernel_literal_expr(expr.args[0], context)
+    if expr.op == "index" and len(expr.args) == 1:
+        symbol = str(expr.args[0])
+        if symbol not in context.symbols:
+            raise UnsupportedSynthesisError(f"unbound source-kernel index symbol: {symbol}")
+        return copy.deepcopy(context.symbols[symbol].expr)
+    if expr.op == "load" and len(expr.args) == 2:
+        buffer = str(expr.args[0])
+        if buffer in context.accumulator_names:
+            return ast.Name(id=context.accumulator_names[buffer], ctx=ast.Load())
+        value_name = context.input_values.get(buffer)
+        if value_name is None:
+            raise UnsupportedSynthesisError(f"source-kernel LoopProgram backend cannot bind load buffer {buffer!r}")
+        return ast.Name(id=value_name, ctx=ast.Load())
+    if expr.op == "getitem" and len(expr.args) == 2:
+        return _source_kernel_getitem_to_ast(expr, context)
+    if expr.op == "reduction" and len(expr.args) == 4:
+        if expr.args[2] not in {"sum", "max"}:
+            raise UnsupportedSynthesisError(f"unsupported source-kernel reduction op: {expr.args[2]!r}")
+        function_name = "tl.sum" if expr.args[2] == "sum" else "tl.max"
+        return ast.Call(
+            func=_parse_expr(function_name),
+            args=[_source_kernel_expr_to_ast(expr.args[3], context)],
+            keywords=[ast.keyword(arg="axis", value=ast.Constant(value=0))],
+        )
+    if expr.op == "to_dtype" and len(expr.args) == 2:
+        return ast.Call(
+            func=ast.Attribute(value=_source_kernel_expr_to_ast(expr.args[0], context), attr="to", ctx=ast.Load()),
+            args=[_delta_dtype_to_ast(expr.args[1])],
+            keywords=[],
+        )
+    if expr.op in {"add", "sub", "mul", "truediv"} and len(expr.args) == 2:
+        return ast.BinOp(
+            left=_source_kernel_expr_to_ast(expr.args[0], context),
+            op=_binary_operator(expr.op),
+            right=_source_kernel_expr_to_ast(expr.args[1], context),
+        )
+    if expr.op == "where" and len(expr.args) == 3:
+        return ast.Call(
+            func=_parse_expr("tl.where"),
+            args=[
+                _source_kernel_expr_to_ast(expr.args[0], context),
+                _source_kernel_expr_to_ast(expr.args[1], context),
+                _source_kernel_expr_to_ast(expr.args[2], context),
+            ],
+            keywords=[],
+        )
+    if expr.op == "logical_not" and len(expr.args) == 1:
+        return ast.UnaryOp(op=ast.Invert(), operand=_source_kernel_expr_to_ast(expr.args[0], context))
+    if expr.op in {"le", "lt", "ge", "gt", "eq"} and len(expr.args) == 2:
+        return ast.Compare(
+            left=_source_kernel_expr_to_ast(expr.args[0], context),
+            ops=[_compare_operator(expr.op)],
+            comparators=[_source_kernel_expr_to_ast(expr.args[1], context)],
+        )
+    if expr.op in {"logical_and", "logical_or", "bitwise_and", "bitwise_or"} and len(expr.args) == 2:
+        return ast.BinOp(
+            left=_source_kernel_expr_to_ast(expr.args[0], context),
+            op=_binary_operator(expr.op),
+            right=_source_kernel_expr_to_ast(expr.args[1], context),
+        )
+    if expr.op in {"maximum", "minimum"} and len(expr.args) == 2:
+        return ast.Call(
+            func=_parse_expr("tl.maximum" if expr.op == "maximum" else "tl.minimum"),
+            args=[
+                _source_kernel_expr_to_ast(expr.args[0], context),
+                _source_kernel_expr_to_ast(expr.args[1], context),
+            ],
+            keywords=[],
+        )
+    if expr.op in {"rsqrt", "sqrt", "exp", "erf", "log"} and len(expr.args) == 1:
+        return ast.Call(
+            func=_parse_expr(f"tl.{expr.op}"),
+            args=[_source_kernel_expr_to_ast(expr.args[0], context)],
+            keywords=[],
+        )
+    raise UnsupportedSynthesisError(f"unsupported source-kernel LoopProgram expression op: {expr.op}")
+
+
+def _source_kernel_getitem_to_ast(expr: InductorExpr, context: _SourceKernelPatchContext) -> ast.expr:
+    if not _is_online_softmax_reduce_getitem(expr, 0) and not _is_online_softmax_reduce_getitem(expr, 1):
+        raise UnsupportedSynthesisError(f"unsupported source-kernel getitem expression: {_expr_debug(expr)}")
+    reduction = expr.args[0]
+    index = int(expr.args[1])
+    if not isinstance(reduction, InductorExpr) or reduction.op != "reduction" or len(reduction.args) != 4:
+        raise UnsupportedSynthesisError(f"unsupported source-kernel getitem base: {_expr_debug(reduction)}")
+    logits = _source_kernel_expr_to_ast(reduction.args[3], context)
+    if index == 0:
+        return ast.Call(
+            func=_parse_expr("tl.max"),
+            args=[logits],
+            keywords=[ast.keyword(arg="axis", value=ast.Constant(value=0))],
+        )
+    if context.online_softmax_max_name is None:
+        raise UnsupportedSynthesisError("online_softmax_reduce sum component requires prior max accumulator")
+    shifted = ast.BinOp(
+        left=logits,
+        op=ast.Sub(),
+        right=ast.Name(id=context.online_softmax_max_name, ctx=ast.Load()),
+    )
+    exp = ast.Call(func=_parse_expr("tl.exp"), args=[shifted], keywords=[])
+    return ast.Call(
+        func=_parse_expr("tl.sum"),
+        args=[exp],
+        keywords=[ast.keyword(arg="axis", value=ast.Constant(value=0))],
+    )
+
+
+def _is_online_softmax_reduce_getitem(value: object, index: int) -> bool:
+    if not isinstance(value, InductorExpr) or value.op != "getitem" or len(value.args) != 2:
+        return False
+    if value.args[1] != index:
+        return False
+    base = value.args[0]
+    return (
+        isinstance(base, InductorExpr)
+        and base.op == "reduction"
+        and len(base.args) == 4
+        and base.args[2] == "online_softmax_reduce"
+    )
+
+
+def _source_kernel_literal_expr(value: object, context: _SourceKernelPatchContext) -> ast.expr:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if float(value) == float(context.extent_value):
+            return ast.Name(id=context.extent_name, ctx=ast.Load())
+        key = _scalar_literal_key(value)
+        if key is not None and key in context.scalar_literal_bindings:
+            return ast.Name(id=context.scalar_literal_bindings[key], ctx=ast.Load())
+    return _literal_expr(value)
+
+
+def _source_kernel_scalar_literal_bindings(
+    inputs: SynthesisInputs,
+    contract: _RowVectorKernelContract,
+) -> dict[tuple[str, object], str]:
+    entrypoint = inputs.source_program.functions.get("run_kernmorph_source")
+    kernel = inputs.source_program.kernels.get(contract.kernel_name)
+    if entrypoint is None or kernel is None:
+        return {}
+    launch = _first_launch_call(entrypoint.node.body, contract.kernel_name)
+    if launch is None:
+        return {}
+
+    env = _entrypoint_prefix_env(inputs, entrypoint, launch)
+    if env is None:
+        return {}
+
+    bindings: dict[tuple[str, object], str | None] = {}
+    parameter_names = _positional_arg_names(kernel.node)
+    for parameter, actual_expr in zip(parameter_names, launch.args, strict=False):
+        try:
+            value = _eval_expr_in_env(actual_expr, env)
+        except Exception:  # noqa: BLE001 - scalar binding is an optimization of generated syntax.
+            continue
+        key = _scalar_literal_key(value)
+        if key is None:
+            continue
+        if key in bindings and bindings[key] != parameter:
+            bindings[key] = None
+        else:
+            bindings[key] = parameter
+    return {key: parameter for key, parameter in bindings.items() if parameter is not None}
+
+
+def _entrypoint_prefix_env(
+    inputs: SynthesisInputs,
+    entrypoint: ast.FunctionDef | ast.AsyncFunctionDef,
+    launch: ast.Call,
+) -> dict[str, Any] | None:
+    try:
+        module = _load_module_from_file(inputs.source_program.path)
+    except Exception:  # noqa: BLE001 - scalar binding should not make synthesis unavailable.
+        return None
+    env = dict(module.__dict__)
+    for arg, value in zip(entrypoint.node.args.args, inputs.example_inputs, strict=False):
+        env[arg.arg] = _clone_value(value)
+    for stmt in entrypoint.node.body:
+        if any(node is launch for node in ast.walk(stmt)):
+            break
+        try:
+            module_ast = ast.Module(body=[copy.deepcopy(stmt)], type_ignores=[])
+            ast.fix_missing_locations(module_ast)
+            exec(compile(module_ast, filename="<kernmorph-source-prefix>", mode="exec"), env, env)
+        except Exception:  # noqa: BLE001 - keep literal binding best-effort and local.
+            return None
+    return env
+
+
+def _eval_expr_in_env(expr: ast.expr, env: dict[str, Any]) -> Any:
+    module_ast = ast.Expression(body=copy.deepcopy(expr))
+    ast.fix_missing_locations(module_ast)
+    return eval(compile(module_ast, filename="<kernmorph-source-prefix-expr>", mode="eval"), env, env)
+
+
+def _scalar_literal_key(value: object) -> tuple[str, object] | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return ("int", int(value))
+    if isinstance(value, float):
+        return ("float", float(value))
+    return None
+
+
+def _assigned_call_result(
+    statements: list[ast.stmt],
+    call_name: str,
+    expected_arg: int | None = None,
+) -> str | None:
+    for stmt in statements:
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        value = stmt.value
+        if not isinstance(value, ast.Call) or _ast_call_name(value.func) != call_name:
+            continue
+        if expected_arg is not None:
+            first = value.args[0] if value.args else None
+            if not isinstance(first, ast.Constant) or first.value != expected_arg:
+                continue
+        return target.id
+    return None
+
+
+def _row_vector_statement_blocks(
+    statements: list[ast.stmt],
+    row_hint: str | None = None,
+) -> Iterable[tuple[list[ast.stmt], str | None]]:
+    yield statements, row_hint
+    for stmt in statements:
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            loop_row_hint = stmt.target.id if isinstance(stmt.target, ast.Name) and _is_tl_range_call(stmt.iter) else None
+            yield from _row_vector_statement_blocks(stmt.body, loop_row_hint)
+            yield from _row_vector_statement_blocks(stmt.orelse, row_hint)
+        elif isinstance(stmt, (ast.While, ast.If)):
+            yield from _row_vector_statement_blocks(stmt.body, row_hint)
+            yield from _row_vector_statement_blocks(stmt.orelse, row_hint)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _row_vector_statement_blocks(stmt.body, row_hint)
+        elif isinstance(stmt, ast.Try):
+            for body in (stmt.body, stmt.orelse, stmt.finalbody, *(handler.body for handler in stmt.handlers)):
+                yield from _row_vector_statement_blocks(body, row_hint)
+
+
+def _is_tl_range_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and _ast_call_name(node.func) in {"tl.range", "range"}
+
+
+def _row_vector_mask_assignment(
+    statements: list[ast.stmt],
+    vector_name: str,
+) -> tuple[int | None, str | None, str | None]:
+    for index, stmt in enumerate(statements):
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            continue
+        target = stmt.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        value = stmt.value
+        if not isinstance(value, ast.Compare) or len(value.ops) != 1 or len(value.comparators) != 1:
+            continue
+        if not isinstance(value.left, ast.Name) or value.left.id != vector_name:
+            continue
+        comparator = value.comparators[0]
+        if not isinstance(comparator, ast.Name):
+            continue
+        return index, target.id, comparator.id
+    return None, None, None
+
+
+def _first_load_offset_with_names_in_block(
+    statements: list[ast.stmt],
+    required_names: set[str],
+    forbidden_names: set[str] | None = None,
+) -> ast.expr | None:
+    forbidden = forbidden_names or set()
+    env: dict[str, ast.expr] = {}
+    for stmt in statements:
+        for call in _calls_named(stmt, "tl.load"):
+            if not call.args:
+                continue
+            pointer = _resolve_expr_aliases(call.args[0], env, preserve_names=required_names | forbidden)
+            offset = _pointer_offset(pointer)
+            if offset is None:
+                continue
+            names = _loaded_name_ids(offset)
+            if required_names <= names and not (names & forbidden):
+                return copy.deepcopy(offset)
+        _update_simple_assignment_env(env, stmt)
+    return None
+
+
+def _first_store_with_resolved_pointer(
+    statements: list[ast.stmt],
+) -> tuple[ast.Call, ast.expr] | None:
+    env: dict[str, ast.expr] = {}
+    for stmt in statements:
+        for call in _calls_named(stmt, "tl.store"):
+            if not call.args:
+                continue
+            return call, _resolve_expr_aliases(call.args[0], env)
+        _update_simple_assignment_env(env, stmt)
+    return None
+
+
+def _update_simple_assignment_env(env: dict[str, ast.expr], stmt: ast.stmt) -> None:
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return
+    target = stmt.targets[0]
+    if not isinstance(target, ast.Name):
+        return
+    env[target.id] = copy.deepcopy(stmt.value)
+
+
+def _resolve_expr_aliases(
+    expr: ast.expr,
+    env: dict[str, ast.expr],
+    preserve_names: set[str] | None = None,
+) -> ast.expr:
+    preserve = preserve_names or set()
+
+    class Resolver(ast.NodeTransformer):
+        def __init__(self) -> None:
+            self.stack: list[str] = []
+
+        def visit_Name(self, node: ast.Name):
+            if (
+                not isinstance(node.ctx, ast.Load)
+                or node.id in preserve
+                or node.id not in env
+                or node.id in self.stack
+            ):
+                return node
+            self.stack.append(node.id)
+            try:
+                replacement = self.visit(copy.deepcopy(env[node.id]))
+            finally:
+                self.stack.pop()
+            return ast.copy_location(replacement, node)
+
+    resolved = Resolver().visit(copy.deepcopy(expr))
+    if not isinstance(resolved, ast.expr):
+        raise UnsupportedSynthesisError("source-kernel pointer alias did not resolve to an expression")
+    return resolved
+
+
+def _calls_named(
+    node: ast.AST,
+    call_name: str,
+) -> Iterable[ast.Call]:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and _ast_call_name(child.func) == call_name:
+            yield child
+
+
+def _first_launch_call(
+    statements: list[ast.stmt],
+    kernel_name: str,
+) -> ast.Call | None:
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Call) and _launch_target_name(node.func) == kernel_name:
+                return node
+    return None
+
+
+def _launch_target_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Subscript):
+        return _launch_target_name(node.value)
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def _pointer_root_name(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _pointer_root_name(expr.left)
+    return None
+
+
+def _pointer_offset(expr: ast.expr) -> ast.expr | None:
+    if not isinstance(expr, ast.BinOp) or not isinstance(expr.op, ast.Add):
+        return None
+    if isinstance(expr.left, ast.Name):
+        return copy.deepcopy(expr.right)
+    left_offset = _pointer_offset(expr.left)
+    if left_offset is not None:
+        return ast.BinOp(left=left_offset, op=ast.Add(), right=copy.deepcopy(expr.right))
+    return None
 
 
 def _compile_wrapper_helper_functions(
@@ -1371,7 +2275,7 @@ def {spec.wrapper_name}({', '.join(spec.helper_args)}):
     __block_d = min(64, triton.next_power_of_2(__dim))
     __block_r = min(128, triton.next_power_of_2(__seq))
     __grid = (__batch, triton.cdiv(__dim, __block_d))
-    {spec.kernel_name}[__grid]({', '.join((*spec.helper_args, '__out'))}, seq=__seq, dim=__dim, BLOCK_R=__block_r, BLOCK_D=__block_d)
+    {spec.kernel_name}[__grid]({', '.join((*spec.helper_args, '__out'))}, reduce_extent=__seq, output_dim=__dim, BLOCK_R=__block_r, BLOCK_D=__block_d)
     return __out
 """
     wrapper = ast.parse(wrapper_source).body[0]
@@ -1459,12 +2363,43 @@ def _reduction_kernel_spec(
     )
 
 
+def _entrypoint_arg_names_for_delta_placeholders(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+) -> tuple[str, ...]:
+    if len(lowering.subgraph.placeholder_origins) != len(lowering.subgraph.placeholders):
+        raise UnsupportedSynthesisError("delta placeholder origins are unavailable")
+    names: list[str] = []
+    for placeholder, origin in zip(
+        lowering.subgraph.placeholders,
+        lowering.subgraph.placeholder_origins,
+        strict=True,
+    ):
+        arg_name = _external_tensor_arg_name(inputs, placeholder)
+        if arg_name is None and origin is not None:
+            arg_name = _external_tensor_arg_name(inputs, origin)
+        if arg_name is None:
+            raise UnsupportedSynthesisError(f"cannot bind delta placeholder input {placeholder!r}")
+        names.append(arg_name)
+    return tuple(names)
+
+
 def _validate_sum_reduction_stage(stage: InductorLoopBody) -> None:
     value = stage.store_value
     if not isinstance(value, InductorExpr) or value.op != "reduction" or len(value.args) != 4:
         raise UnsupportedSynthesisError(f"unsupported reduction stage value: {_expr_debug(value)}")
     if value.args[2] != "sum":
         raise UnsupportedSynthesisError(f"unsupported reduction kind: {value.args[2]!r}")
+
+
+def _validate_source_kernel_reduction_stage(stage: InductorLoopBody) -> None:
+    value = stage.store_value
+    if isinstance(value, InductorExpr) and value.op == "reduction" and len(value.args) == 4:
+        if value.args[2] in {"sum", "max"}:
+            return
+    if _is_online_softmax_reduce_getitem(value, 0) or _is_online_softmax_reduce_getitem(value, 1):
+        return
+    raise UnsupportedSynthesisError(f"unsupported source-kernel reduction stage value: {_expr_debug(value)}")
 
 
 def _source_call_positional_tensor_arg_count(source_call: _SourceCallSite) -> int:
@@ -1536,21 +2471,30 @@ def _loaded_name_ids(node: ast.AST) -> set[str]:
 
 
 def _compile_reduction_kernel_function(spec: _ReductionKernelSpec) -> ast.FunctionDef:
-    args = ", ".join((*spec.helper_args, "__out", "seq: tl.constexpr", "dim: tl.constexpr", "BLOCK_R: tl.constexpr", "BLOCK_D: tl.constexpr"))
+    args = ", ".join(
+        (
+            *spec.helper_args,
+            "__out",
+            "reduce_extent: tl.constexpr",
+            "output_dim: tl.constexpr",
+            "BLOCK_R: tl.constexpr",
+            "BLOCK_D: tl.constexpr",
+        )
+    )
     lines = [
         "@triton.jit",
         f"def {spec.kernel_name}({args}):",
         "    batch_id = tl.program_id(0)",
         "    dim_block = tl.program_id(1)",
         "    offs_d = dim_block * BLOCK_D + tl.arange(0, BLOCK_D)",
-        "    valid_d = offs_d < dim",
+        "    valid_d = offs_d < output_dim",
     ]
     accumulator_names = {stage.store_buffer: f"__acc_{stage.store_buffer}" for stage in spec.reductions}
     for stage in spec.reductions:
         lines.append(f"    {accumulator_names[stage.store_buffer]} = {_reduction_accumulator_init(stage, spec.final_stage)}")
-    lines.append("    for __r_start in range(0, seq, BLOCK_R):")
+    lines.append("    for __r_start in range(0, reduce_extent, BLOCK_R):")
     lines.append("        offs_r = __r_start + tl.arange(0, BLOCK_R)")
-    lines.append("        valid_r = offs_r < seq")
+    lines.append("        valid_r = offs_r < reduce_extent")
     for stage in spec.reductions:
         context = _triton_stage_context(spec, stage, accumulator_names)
         reduction_expr = _triton_expr_to_ast(stage.store_value, context)
@@ -1562,7 +2506,7 @@ def _compile_reduction_kernel_function(spec: _ReductionKernelSpec) -> ast.Functi
     final_context = _triton_stage_context(spec, spec.final_stage, accumulator_names)
     result_expr = _triton_expr_to_ast(spec.final_stage.store_value, final_context)
     lines.append(f"    __result = {ast.unparse(ast.fix_missing_locations(result_expr))}")
-    lines.append("    tl.store(__out + batch_id * dim + offs_d, __result, mask=valid_d)")
+    lines.append("    tl.store(__out + batch_id * output_dim + offs_d, __result, mask=valid_d)")
     module = ast.parse("\n".join(lines) + "\n")
     function = module.body[0]
     if not isinstance(function, ast.FunctionDef):
@@ -1641,7 +2585,7 @@ def _triton_expr_to_ast(expr: InductorExpr | object, context: _TritonStageContex
         buffer = str(expr.args[0])
         if buffer in context.accumulator_names:
             return ast.Name(id=context.accumulator_names[buffer], ctx=ast.Load())
-        if buffer == context.source_producer.buffer_name:
+        if context.source_producer is not None and buffer == context.source_producer.buffer_name:
             return _source_producer_load_expr(expr.args[1], context)
         pointer, mask = _triton_load_pointer_and_mask(buffer, expr.args[1], context)
         keywords = [ast.keyword(arg="mask", value=mask), ast.keyword(arg="other", value=ast.Constant(value=0.0))]
@@ -1673,6 +2617,12 @@ def _triton_expr_to_ast(expr: InductorExpr | object, context: _TritonStageContex
             args=[_triton_expr_to_ast(expr.args[0], context), _triton_expr_to_ast(expr.args[1], context)],
             keywords=[],
         )
+    if expr.op in {"rsqrt", "sqrt", "exp", "erf"} and len(expr.args) == 1:
+        return ast.Call(
+            func=_parse_expr(f"tl.{expr.op}"),
+            args=[_triton_expr_to_ast(expr.args[0], context)],
+            keywords=[],
+        )
     raise UnsupportedSynthesisError(f"unsupported Triton reduction expression op: {expr.op}")
 
 
@@ -1690,7 +2640,7 @@ def _source_producer_load_expr(
     token_ptr = ast.BinOp(
         left=ast.Name(id=context.source_producer.index_arg, ctx=ast.Load()),
         op=ast.Add(),
-        right=_parse_expr("batch_id * seq + offs_r[:, None]"),
+        right=_parse_expr("batch_id * reduce_extent + offs_r[:, None]"),
     )
     token = ast.Call(
         func=_parse_expr("tl.load"),
@@ -1704,7 +2654,7 @@ def _source_producer_load_expr(
         left=ast.Name(id=context.source_producer.value_arg, ctx=ast.Load()),
         op=ast.Add(),
         right=ast.BinOp(
-            left=ast.BinOp(left=token, op=ast.Mult(), right=ast.Name(id="dim", ctx=ast.Load())),
+            left=ast.BinOp(left=token, op=ast.Mult(), right=ast.Name(id="output_dim", ctx=ast.Load())),
             op=ast.Add(),
             right=_parse_expr("offs_d[None, :]"),
         ),
@@ -1792,9 +2742,9 @@ def _size_expr_for_role(role: str) -> ast.expr:
     if role == "batch":
         raise UnsupportedSynthesisError("batch-sized trailing strides are not supported in Triton reduction helper")
     if role == "reduce":
-        return ast.Name(id="seq", ctx=ast.Load())
+        return ast.Name(id="reduce_extent", ctx=ast.Load())
     if role == "inner":
-        return ast.Name(id="dim", ctx=ast.Load())
+        return ast.Name(id="output_dim", ctx=ast.Load())
     raise UnsupportedSynthesisError(f"unsupported tensor axis role: {role}")
 
 

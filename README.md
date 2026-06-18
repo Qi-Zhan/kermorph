@@ -104,17 +104,17 @@ kernel families that have the same source/reference/variant shape:
 ```text
 matmul_bias_gelu
 softmax_masked_log
-layernorm_rmsnorm
+rmsnorm_residual_affine
 moe_grouped_gemm_gate
 quant_gemm_per_channel
 embedding_position_pool
 stencil_boundary_relu
 ```
 
-The matmul, softmax, layer norm, grouped GEMM, and block-scaled matmul sources
-come from Triton official tutorials. Embedding and stencil use task-local
-Triton source programs because there is no direct official tutorial with the
-same semantic variant.
+The matmul, softmax, grouped GEMM, and block-scaled matmul sources come from
+Triton official tutorials. RMSNorm, embedding, and stencil use task-local Triton
+source programs because there is no direct official tutorial with the same
+semantic variant.
 
 See `benchmarks/tasks/PROVENANCE.md` for the current source-lineage record and
 the remaining publication checklist.

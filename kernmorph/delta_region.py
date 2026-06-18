@@ -60,6 +60,9 @@ class DeltaSubgraph:
     graph_module: GraphModule
     # Original target FX node names bound to graph_module placeholders.
     placeholders: tuple[str, ...]
+    # Original target FX placeholder names that each delta placeholder derives
+    # from through transparent tensor conversions, when recoverable.
+    placeholder_origins: tuple[str | None, ...]
     # Original target FX node name returned by the subgraph.
     output: str
 
@@ -386,8 +389,32 @@ def build_delta_subgraph(
     return DeltaSubgraph(
         graph_module=GraphModule(target_graph_module, graph, "delta_region"),
         placeholders=tuple(placeholders),
+        placeholder_origins=tuple(_placeholder_origin_name(target_nodes[name]) for name in placeholders),
         output=region.target_output,
     )
+
+
+def _placeholder_origin_name(node: Node) -> str | None:
+    if node.op == "placeholder":
+        return node.name
+    if not _is_transparent_placeholder_origin_op(node):
+        return None
+    node_args = [arg for arg in node.args if isinstance(arg, Node)]
+    if len(node_args) != 1:
+        return None
+    return _placeholder_origin_name(node_args[0])
+
+
+def _is_transparent_placeholder_origin_op(node: Node) -> bool:
+    if node.op != "call_function":
+        return False
+    target = str(node.target)
+    return target in {
+        "aten.to.dtype",
+        "aten.detach.default",
+        "aten.clone.default",
+        "aten.contiguous.default",
+    }
 
 
 def lower_view_subgraph_to_loop_body(subgraph: DeltaSubgraph) -> InductorLoopBody | None:

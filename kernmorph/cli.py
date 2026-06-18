@@ -130,6 +130,8 @@ def _json_safe(value):
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
+    if not isinstance(value, (str, int, float, bool, type(None), dict, list, tuple)):
+        return str(value)
     if isinstance(value, dict):
         return {key: _json_safe(item) for key, item in value.items()}
     if isinstance(value, list):
