@@ -57,6 +57,9 @@ class InductorLoopBody:
     store_index: Any
     # Scalar/tensor expression that will become the patch grammar.
     store_value: Any
+    # Store operation kind captured from Inductor. Pointwise loops use "store";
+    # reductions use "store_reduction".
+    store_kind: str = "store"
     kernel_name: str | None = None
     input_buffers: tuple[InductorInputBuffer, ...] = ()
 
@@ -67,9 +70,30 @@ class InductorLoopBody:
             "store_buffer": self.store_buffer,
             "store_index": _expr_to_dict(self.store_index),
             "store_value": _expr_to_dict(self.store_value),
+            "store_kind": self.store_kind,
             "kernel_name": self.kernel_name,
             "input_buffers": [input_buffer.summary() for input_buffer in self.input_buffers],
         }
+
+
+@dataclass(frozen=True)
+class InductorProgram:
+    """Multi-stage Inductor lowering for reductions and final pointwise stores."""
+
+    stages: tuple[InductorLoopBody, ...]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "stages": [stage.summary() for stage in self.stages],
+        }
+
+    @property
+    def pointwise_stages(self) -> tuple[InductorLoopBody, ...]:
+        return tuple(stage for stage in self.stages if stage.store_kind == "store")
+
+    @property
+    def reduction_stages(self) -> tuple[InductorLoopBody, ...]:
+        return tuple(stage for stage in self.stages if stage.store_kind == "store_reduction")
 
 
 def compile_fx_with_inductor_loop_body(
@@ -81,6 +105,15 @@ def compile_fx_with_inductor_loop_body(
     This intentionally does not parse generated source. It intercepts
     SchedulerNode construction and walks the captured LoopBody FX graph.
     """
+    program = compile_fx_with_inductor_program(graph_module, example_inputs)
+    return _select_single_loop_body(program.stages)
+
+
+def compile_fx_with_inductor_program(
+    graph_module: torch.fx.GraphModule,
+    example_inputs: tuple[torch.Tensor, ...],
+) -> InductorProgram:
+    """Compile a delta graph and capture all Inductor LoopBody stages."""
     if not torch.cuda.is_available():
         raise InductorBridgeError("CUDA is required for Inductor LoopBody lowering")
 
@@ -132,22 +165,25 @@ def compile_fx_with_inductor_loop_body(
             else:
                 os.environ["TORCHINDUCTOR_CACHE_DIR"] = old_cache
 
-    loop_bodies = [
+    loop_bodies = tuple(
         _loop_body_from_scheduler_node(node, tuple(captured_input_buffers))
         for node in captured_nodes
         if getattr(node, "_body", None) is not None
-    ]
-    return _select_single_loop_body(tuple(loop_bodies))
+    )
+    if not loop_bodies:
+        raise InductorBridgeError("Inductor did not produce a LoopBody")
+    return InductorProgram(stages=loop_bodies)
 
 
 def _select_single_loop_body(loop_bodies: tuple[InductorLoopBody, ...]) -> InductorLoopBody:
-    if not loop_bodies:
+    pointwise = tuple(stage for stage in loop_bodies if stage.store_kind == "store")
+    if not pointwise:
         raise InductorBridgeError("Inductor did not produce a pointwise LoopBody")
-    if len(loop_bodies) != 1:
+    if len(loop_bodies) != 1 or len(pointwise) != 1:
         raise InductorBridgeError(
             f"Inductor produced {len(loop_bodies)} LoopBodies; final output selection is not implemented"
         )
-    return loop_bodies[0]
+    return pointwise[0]
 
 
 def loop_body_from_inductor_object(
@@ -181,12 +217,12 @@ def loop_body_from_inductor_object(
         (
             value
             for value in env.values()
-            if isinstance(value, InductorExpr) and value.op == "store"
+            if isinstance(value, InductorExpr) and value.op in {"store", "store_reduction"}
         ),
         None,
     )
     if store_expr is None:
-        raise InductorBridgeError("captured LoopBody does not contain ops.store")
+        raise InductorBridgeError("captured LoopBody does not contain ops.store or ops.store_reduction")
 
     return InductorLoopBody(
         var_ranges=var_ranges,
@@ -194,6 +230,7 @@ def loop_body_from_inductor_object(
         store_buffer=str(store_expr.args[0]),
         store_index=store_expr.args[1],
         store_value=store_expr.args[2],
+        store_kind=store_expr.op,
         kernel_name=kernel_name,
         input_buffers=input_buffers,
     )
@@ -220,8 +257,12 @@ def _expr_from_call_method(node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -
         return InductorExpr("constant", (args[0],))
     if method == "load":
         return InductorExpr("load", (str(args[0]), args[1]))
+    if method == "reduction":
+        return InductorExpr("reduction", tuple(args))
     if method == "store":
         return InductorExpr("store", (str(args[0]), args[1], args[2]))
+    if method == "store_reduction":
+        return InductorExpr("store_reduction", (str(args[0]), args[1], args[2]))
     return InductorExpr(method, tuple(args))
 
 

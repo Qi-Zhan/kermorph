@@ -42,9 +42,11 @@ def unwrap_python_kernel(kernel: Any):
     raise KernelUnwrapError(f"cannot unwrap Triton kernel object of type {type(kernel).__name__}")
 
 
-def to_interpreted_function(kernel: Any) -> InterpretedFunction:
+def to_interpreted_function(kernel: Any) -> Any:
     if isinstance(kernel, InterpretedFunction):
         return kernel
+    if isinstance(kernel, Autotuner):
+        return InterpretedAutotunedFunction(kernel)
     return InterpretedFunction(unwrap_python_kernel(kernel))
 
 
@@ -83,6 +85,42 @@ def interpret_callable_with_values(fn, *args, **kwargs):
 
 def is_triton_kernel_object(value: Any) -> bool:
     return isinstance(value, _TRITON_KERNEL_TYPES)
+
+
+class InterpretedAutotunedFunction:
+    """Interpreter facade for a Triton autotuned kernel.
+
+    Real CUDA execution should still go through Triton's Autotuner. The local
+    interpreter only needs a deterministic meta-parameter assignment so source
+    value capture can execute wrappers whose launch relies on autotune configs.
+    """
+
+    def __init__(self, kernel: Autotuner) -> None:
+        self.kernel = kernel
+        self.fn = unwrap_python_kernel(kernel)
+        self.interpreted = InterpretedFunction(self.fn)
+        self.meta = dict(kernel.configs[0].kwargs)
+
+        def run(*args, **kwargs):
+            grid = kwargs["grid"]
+            return self[grid](*args, **kwargs)
+
+        self.run = run
+
+    @property
+    def __name__(self):
+        return self.fn.__name__
+
+    def __getitem__(self, grid):
+        executor = self.interpreted[grid]
+
+        def configured_executor(*args, **kwargs):
+            return executor(*args, **{**self.meta, **kwargs})
+
+        return configured_executor
+
+    def __call__(self, *args, **kwargs):
+        return self.interpreted(*args, **{**self.meta, **kwargs})
 
 
 @contextmanager

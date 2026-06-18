@@ -262,7 +262,7 @@ def parse_source_program(path: Path, text: str | None = None) -> SourceProgram:
     module_ast = py_ast.parse(source, filename=str(path))
     functions = _top_level_functions(module_ast)
     kernel_names = {name for name, node in functions.items() if _is_triton_jit_function(node)}
-    launched_kernel_names = _launched_kernel_names(functions.get("run_kernmorph_source"), kernel_names)
+    launched_kernel_names = _launched_kernel_names(functions.get("run_kernmorph_source"), functions, kernel_names)
 
     source_map: dict[SourceNodeId, SourceNodeInfo] = {}
     function_objects: dict[str, SourceFunction] = {}
@@ -639,6 +639,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 self.splices_after.setdefault(producer_id, []).append(splice)
 
     def visit_Module(self, node: py_ast.Module):
+        self._prepare_function_argument_forwarding(node)
         node.body = self._visit_stmt_list(node.body)
         return node
 
@@ -646,8 +647,8 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
-        scope_names = self._function_scope_names(node)
         self._forward_kernel_signature_args(node)
+        scope_names = self._function_scope_names(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
         self.scope_stack.append(scope_names)
@@ -661,8 +662,8 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if self.function_name is not None and node.name == self.entrypoint_name:
             node.name = self.function_name
         node.decorator_list = [self.visit(item) for item in node.decorator_list]
-        scope_names = self._function_scope_names(node)
         self._forward_kernel_signature_args(node)
+        scope_names = self._function_scope_names(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
         self.scope_stack.append(scope_names)
@@ -747,7 +748,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if not arguments:
             return
         existing = {arg.arg for arg in node.args.args}
-        insert_at = _first_constexpr_arg_index(node.args.args)
+        insert_at = _forwarded_arg_insert_index(node.args)
         self.kernel_argument_insert_index[node.name] = insert_at
         for argument in arguments:
             if argument.arg_name in existing:
@@ -755,6 +756,35 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             node.args.args.insert(insert_at, py_ast.arg(arg=argument.arg_name))
             existing.add(argument.arg_name)
             insert_at += 1
+
+    def _prepare_function_argument_forwarding(self, module_ast: py_ast.Module) -> None:
+        functions = _top_level_functions(module_ast)
+        changed = True
+        while changed:
+            changed = False
+            for function_name, function in functions.items():
+                for callee_name in self._called_function_names(function):
+                    for argument in self.kernel_arguments.get(callee_name, ()):
+                        changed = self._add_forwarded_argument(function_name, argument) or changed
+
+    def _called_function_names(self, function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> set[str]:
+        names: set[str] = set()
+        for stmt in function.body:
+            for node in py_ast.walk(stmt):
+                if not isinstance(node, py_ast.Call):
+                    continue
+                name = _launch_target_name(node.func) or _call_name(node.func)
+                if name is not None:
+                    names.add(name)
+        return names
+
+    def _add_forwarded_argument(self, function_name: str, argument: KernelArgument) -> bool:
+        arguments = self.kernel_arguments.setdefault(function_name, [])
+        for existing in arguments:
+            if existing.arg_name == argument.arg_name:
+                return False
+        arguments.append(argument)
+        return True
 
     def _function_scope_names(self, node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> set[str]:
         scope_names = set(_positional_arg_names(node))
@@ -1096,6 +1126,15 @@ def _first_constexpr_arg_index(args: list[py_ast.arg]) -> int:
     return len(args)
 
 
+def _forwarded_arg_insert_index(args: py_ast.arguments) -> int:
+    constexpr_index = _first_constexpr_arg_index(args.args)
+    if constexpr_index < len(args.args):
+        return constexpr_index
+    if args.defaults:
+        return len(args.args) - len(args.defaults)
+    return len(args.args)
+
+
 def _annotation_name(node: py_ast.AST | None) -> str | None:
     if node is None:
         return None
@@ -1114,17 +1153,30 @@ def _decorator_name(node: py_ast.AST) -> str | None:
 
 def _launched_kernel_names(
     entrypoint: py_ast.FunctionDef | py_ast.AsyncFunctionDef | None,
+    functions: dict[str, py_ast.FunctionDef | py_ast.AsyncFunctionDef],
     kernel_names: set[str],
 ) -> set[str]:
     if entrypoint is None:
         return set()
     launched: set[str] = set()
-    for node in py_ast.walk(entrypoint):
-        if not isinstance(node, py_ast.Call):
+    reachable_functions = {entrypoint.name}
+    stack = [entrypoint.name]
+    while stack:
+        function = functions.get(stack.pop())
+        if function is None:
             continue
-        name = _launch_target_name(node.func)
-        if name in kernel_names:
-            launched.add(name)
+        for stmt in function.body:
+            for node in py_ast.walk(stmt):
+                if not isinstance(node, py_ast.Call):
+                    continue
+                launch_name = _launch_target_name(node.func)
+                if launch_name in kernel_names:
+                    launched.add(launch_name)
+                    continue
+                call_name = _call_name(node.func)
+                if call_name in functions and call_name not in reachable_functions:
+                    reachable_functions.add(call_name)
+                    stack.append(call_name)
     return launched
 
 

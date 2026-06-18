@@ -21,7 +21,7 @@ from kernmorph.delta_region import (
 from kernmorph.fx_export import TaskFxGraphs, diff_task_fx_graphs, export_task_graphs, make_example_inputs
 from kernmorph.fx_values import FxValueCapture, FxValueSnapshot, capture_fx_values
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
-from kernmorph.inductor_bridge import InductorBridgeError, compile_fx_with_inductor_loop_body
+from kernmorph.inductor_bridge import InductorBridgeError, compile_fx_with_inductor_program
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES, read_method_inputs
 from kernmorph.source_ir import SourceNodeInfo, SourceProgram
 from kernmorph.source_runtime import SourceRuntimeCaptureResult, capture_source_triton_values_for_task
@@ -351,7 +351,7 @@ def _lower_delta_region(
         )
 
     try:
-        loop_body = compile_fx_with_inductor_loop_body(subgraph.graph_module, placeholder_inputs)
+        loop_program = compile_fx_with_inductor_program(subgraph.graph_module, placeholder_inputs)
     except InductorBridgeError as exc:
         return DeltaLowering(
             region=region,
@@ -360,12 +360,22 @@ def _lower_delta_region(
             status="unavailable",
             reason=str(exc),
         )
+    pointwise_stages = loop_program.pointwise_stages
+    if len(loop_program.stages) == 1 and len(pointwise_stages) == 1:
+        return DeltaLowering(
+            region=region,
+            subgraph=subgraph,
+            placeholder_inputs=placeholder_inputs,
+            loop_body=pointwise_stages[0],
+            loop_program=loop_program,
+            status="available",
+        )
 
     return DeltaLowering(
         region=region,
         subgraph=subgraph,
         placeholder_inputs=placeholder_inputs,
-        loop_body=loop_body,
+        loop_program=loop_program,
         status="available",
     )
 

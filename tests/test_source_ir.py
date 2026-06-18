@@ -48,6 +48,37 @@ def run_kernmorph_source(x, params):
     assert any(info.kind == "arithmetic_expr" for info in program.source_map.values())
 
 
+def test_source_program_discovers_kernel_launched_through_python_wrapper(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    values = tl.load(x + offsets)
+    tl.store(x + offsets, values)
+
+
+def launch(x):
+    _kernel[(1,)](x, BLOCK=4)
+
+
+def run_kernmorph_source(x, params):
+    launch(x)
+    return x
+""",
+        encoding="utf-8",
+    )
+
+    program = parse_source_program(source_path)
+
+    assert program.kernels["_kernel"].launched_from_entrypoint
+
+
 def test_render_candidate_source_applies_delta_splice_without_raw_source(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
@@ -228,6 +259,98 @@ def run_kernmorph_source(x, bias, params):
 
     assert "def _kernel(x, out, bias, n: tl.constexpr, BLOCK: tl.constexpr):" in rendered
     assert "_kernel[1,](x, x, bias, x.numel(), BLOCK=4)" in rendered
+
+
+def test_render_candidate_source_forwards_kernel_argument_through_python_wrapper(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, out, BLOCK: tl.constexpr):
+    vals = tl.load(x + tl.arange(0, BLOCK))
+    tl.store(out + tl.arange(0, BLOCK), vals)
+
+
+def launch_kernel(x, out):
+    _kernel[(1,)](x, out, BLOCK=4)
+
+
+def run_kernmorph_source(x, bias, params):
+    launch_kernel(x, x)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_kernel",
+                    arg_name="bias",
+                    source_expr=ast.Name(id="bias", ctx=ast.Load()),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _kernel(x, out, bias, BLOCK: tl.constexpr):" in rendered
+    assert "def launch_kernel(x, out, bias):" in rendered
+    assert "_kernel[1,](x, out, bias, BLOCK=4)" in rendered
+    assert "launch_kernel(x, x, bias)" in rendered
+
+
+def test_render_candidate_source_forwards_argument_before_wrapper_defaults(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(x, out, bias, MODE: tl.constexpr):
+    vals = tl.load(x + tl.arange(0, 4))
+    tl.store(out + tl.arange(0, 4), vals)
+
+
+def launch_kernel(x, out, mode=""):
+    _kernel[(1,)](x, out, bias, MODE=mode)
+
+
+def run_kernmorph_source(x, bias, params):
+    launch_kernel(x, x)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_kernel",
+                    arg_name="bias",
+                    source_expr=ast.Name(id="bias", ctx=ast.Load()),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def launch_kernel(x, out, bias, mode=''):" in rendered
+    assert "launch_kernel(x, x, bias)" in rendered
 
 
 def test_render_candidate_source_forwards_expression_kernel_argument(tmp_path):

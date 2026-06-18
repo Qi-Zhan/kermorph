@@ -225,6 +225,10 @@ def get_autotune_config():
 #       meta-parameters (e.g., `BLOCK_SIZE_M`) and compilation options (e.g., `num_warps`) to try
 #   - An auto-tuning *key* whose change in values will trigger evaluation of all the
 #       provided configs
+@triton.autotune(
+    configs=get_autotune_config(),
+    key=["M", "N", "K"],
+)
 @triton.jit
 def matmul_kernel(
         # Pointers to matrices
@@ -354,34 +358,7 @@ def run_kernmorph_source(a, b, bias, params):
     if a.dtype != torch.float16:
         a = a.to(torch.float16)
         b = b.to(torch.float16)
-
-    M, K = (int(dim) for dim in a.shape)
-    N = int(b.shape[1])
-    c = torch.empty((M, N), device=a.device, dtype=torch.float16)
-    block_m = min(16, triton.next_power_of_2(M))
-    block_n = min(16, triton.next_power_of_2(N))
-    block_k = min(16, triton.next_power_of_2(K))
-    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
-    matmul_kernel[grid](
-        a,
-        b,
-        c,
-        M,
-        N,
-        K,
-        a.stride(0),
-        a.stride(1),
-        b.stride(0),
-        b.stride(1),
-        c.stride(0),
-        c.stride(1),
-        BLOCK_SIZE_M=block_m,
-        BLOCK_SIZE_N=block_n,
-        BLOCK_SIZE_K=block_k,
-        GROUP_SIZE_M=4,
-        ACTIVATION="",
-    )
-    return c
+    return matmul(a, b)
 
 
 # %%

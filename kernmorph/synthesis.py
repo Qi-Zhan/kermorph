@@ -25,6 +25,7 @@ from kernmorph.delta_semantics import (
     compile_loop_body_delta,
 )
 from kernmorph.correspondence import ExecutionCorrespondence
+from kernmorph.inductor_bridge import InductorExpr, InductorLoopBody
 from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
@@ -37,6 +38,7 @@ from kernmorph.source_ir import (
     SynthesisPatch,
     NoPublicArtifactEntrypointError,
     UnsupportedArtifactEntrypointError,
+    get_source_expr_id,
     get_source_node_id,
     render_candidate_artifact_source,
     render_candidate_source,
@@ -177,8 +179,8 @@ class _LoweringSpliceGroup:
     group_key: tuple[int, int]
     lowering_index: int
     lowering: DeltaLowering
-    computation: DeltaComputation
-    helper_function: ast.FunctionDef
+    computation: DeltaComputation | None
+    helper_functions: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]
     splices: tuple[DeltaSplice, ...]
 
 
@@ -431,9 +433,28 @@ def _collect_splice_groups(
     failures: list[str] = []
     emitted_target_outputs: set[str] = set()
     for lowering_index, lowering in enumerate(inputs.delta_lowerings):
-        if lowering.loop_body is None:
+        if lowering.loop_body is None and lowering.loop_program is None:
             continue
         if lowering.region.target_output in emitted_target_outputs:
+            continue
+        if lowering.loop_body is None and lowering.loop_program is not None:
+            try:
+                helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
+                helper_functions, splice = _compile_wrapper_helper_splice(inputs, lowering, helper_name)
+            except UnsupportedSynthesisError as exc:
+                failures.append(f"{lowering.region.target_output}: {exc}")
+                continue
+            groups.append(
+                _LoweringSpliceGroup(
+                    group_key=(lowering_index, 0),
+                    lowering_index=lowering_index,
+                    lowering=lowering,
+                    computation=None,
+                    helper_functions=helper_functions,
+                    splices=(splice,),
+                )
+            )
+            emitted_target_outputs.add(lowering.region.target_output)
             continue
         try:
             computation = compile_loop_body_delta(lowering.loop_body)
@@ -498,7 +519,7 @@ def _collect_splice_groups(
                             lowering_index=lowering_index,
                             lowering=lowering,
                             computation=computation,
-                            helper_function=helper_function,
+                            helper_functions=(helper_function,),
                             splices=(splice,),
                         )
                     )
@@ -509,7 +530,7 @@ def _collect_splice_groups(
                         lowering_index=lowering_index,
                         lowering=lowering,
                         computation=computation,
-                        helper_function=helper_function,
+                        helper_functions=(helper_function,),
                         splices=tuple(splices),
                     )
                 )
@@ -644,9 +665,10 @@ def _patch_from_selection(
     splices = tuple(selected.splice for selected in selection)
     helper_functions = tuple(
         _unique_helper_functions(
-            selected.group.helper_function
+            helper_function
             for selected in selection
             if _splice_uses_helper(selected.splice)
+            for helper_function in selected.group.helper_functions
         )
     )
     kernel_arguments = _merge_kernel_arguments(
@@ -659,14 +681,28 @@ def _patch_from_selection(
         metadata = {
             "strategy": strategy,
             "delta_region": group.lowering.region.summary(),
-            "delta_computation": group.computation.summary(),
         }
+        if group.computation is not None:
+            metadata["delta_computation"] = group.computation.summary()
+        if group.lowering.loop_program is not None:
+            metadata["delta_program"] = group.lowering.loop_program.summary()
     else:
         metadata = {
             "strategy": strategy,
             "delta_regions": [selected.group.lowering.region.summary() for selected in selection],
-            "delta_computations": [selected.group.computation.summary() for selected in selection],
         }
+        if any(selected.group.computation is not None for selected in selection):
+            metadata["delta_computations"] = [
+                selected.group.computation.summary()
+                for selected in selection
+                if selected.group.computation is not None
+            ]
+        if any(selected.group.lowering.loop_program is not None for selected in selection):
+            metadata["delta_programs"] = [
+                selected.group.lowering.loop_program.summary()
+                for selected in selection
+                if selected.group.lowering.loop_program is not None
+            ]
     return SynthesisPatch(
         splices=splices,
         helper_functions=helper_functions,
@@ -886,41 +922,43 @@ def _enumerate_output_tail_delta_splices(
 ) -> Iterable[DeltaSplice]:
     if lowering.region.kind != "output":
         return
-    base_slot = _source_slot_from_correspondence(inputs, lowering)
-    if base_slot is None:
-        raise UnsupportedSynthesisError("output-tail delta has no matched source anchor slot")
 
     yielded = False
     failures: list[str] = []
-    for site in _output_tail_sites_for_slot(inputs, base_slot, computation, lowering):
-        index_symbols = _output_tail_index_symbols(computation, lowering)
-        try:
-            for index_bindings in _index_binding_candidates_for_symbols(
-                inputs,
-                source_bindings,
-                computation,
-                lowering,
-                site.input_slot,
-                index_symbols,
-                scope_node_id=site.consumer_node_id,
-            ):
-                load_bindings = _load_bindings_for_slot(
+    saw_slot = False
+    index_symbols = _output_tail_index_symbols(computation, lowering)
+    for base_slot in _source_slot_candidates(inputs, computation, lowering):
+        saw_slot = True
+        for site in _output_tail_sites_for_slot(inputs, base_slot, computation, lowering):
+            try:
+                for index_bindings in _index_binding_candidates_for_symbols(
                     inputs,
+                    source_bindings,
                     computation,
                     lowering,
                     site.input_slot,
-                    index_bindings,
-                )
-                yielded = True
-                yield _build_output_tail_delta_splice(
-                    computation,
-                    lowering,
-                    helper_name,
-                    site,
-                    {**load_bindings, **index_bindings},
-                )
-        except UnsupportedSynthesisError as exc:
-            failures.append(str(exc))
+                    index_symbols,
+                    scope_node_id=site.consumer_node_id,
+                ):
+                    load_bindings = _load_bindings_for_slot(
+                        inputs,
+                        computation,
+                        lowering,
+                        site.input_slot,
+                        index_bindings,
+                    )
+                    yielded = True
+                    yield _build_output_tail_delta_splice(
+                        computation,
+                        lowering,
+                        helper_name,
+                        site,
+                        {**load_bindings, **index_bindings},
+                    )
+            except UnsupportedSynthesisError as exc:
+                failures.append(str(exc))
+    if not saw_slot:
+        raise UnsupportedSynthesisError("output-tail delta has no source anchor slot candidates")
     if not yielded and failures:
         raise UnsupportedSynthesisError("no output-tail source binding candidates; " + "; ".join(failures[:5]))
 
@@ -1227,6 +1265,631 @@ def _build_constant_replacement_splice(
             "uses_helper": False,
         },
     )
+
+
+def _compile_wrapper_helper_splice(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    helper_name: str,
+) -> tuple[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...], DeltaSplice]:
+    source_call = _entrypoint_return_call_site(inputs)
+    if source_call is None:
+        raise UnsupportedSynthesisError("output delta has no source call expression slot")
+    helper_functions, helper_args = _compile_wrapper_helper_functions(inputs, lowering, helper_name, source_call)
+    source_arg_names = helper_args[: _source_call_positional_tensor_arg_count(source_call)]
+    bindings = {
+        name: copy.deepcopy(arg)
+        for name, arg in zip(source_arg_names, source_call.call.args, strict=False)
+    }
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Call(
+            func=ast.Name(id=helper_name, ctx=ast.Load()),
+            args=[ast.Name(id=name, ctx=ast.Load()) for name in helper_args],
+            keywords=[],
+        ),
+    )
+    return helper_functions, DeltaSplice(
+        cut=SourceCut(
+            slot=SourceValueSlot(
+                producer_node_id=source_call.slot.producer_node_id,
+                consumer_node_id=source_call.slot.consumer_node_id,
+                slot_node_id=source_call.slot.slot_node_id,
+                value_name=source_call.slot.value_name,
+                value_expr=copy.deepcopy(source_call.slot.value_expr),
+            ),
+            placement="replace_expr",
+        ),
+        fragment=DeltaFragment(statements=(statement,), output_name=None),
+        bindings=bindings,
+        metadata={
+            "kind": "compiled_delta_wrapper_helper",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "helper": helper_name,
+        },
+    )
+
+
+@dataclass(frozen=True)
+class _ReductionKernelSpec:
+    wrapper_name: str
+    kernel_name: str
+    helper_args: tuple[str, ...]
+    source_arg_count: int
+    input_buffer_args: dict[str, str]
+    input_buffer_shapes: dict[str, tuple[int, ...]]
+    source_producer: "_SourceProducerSpec"
+    reductions: tuple[InductorLoopBody, ...]
+    final_stage: InductorLoopBody
+
+
+@dataclass(frozen=True)
+class _SourceCallSite:
+    slot: SourceValueSlot
+    call: ast.Call
+
+
+@dataclass(frozen=True)
+class _SourceProducerSpec:
+    buffer_name: str
+    value_arg: str
+    index_arg: str
+    source_shape: tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class _StageSymbol:
+    expr: ast.expr
+    mask: ast.expr | None
+    role: str
+
+
+@dataclass(frozen=True)
+class _TritonStageContext:
+    stage: InductorLoopBody
+    symbols: dict[str, _StageSymbol]
+    input_buffer_args: dict[str, str]
+    input_buffer_shapes: dict[str, tuple[int, ...]]
+    source_producer: _SourceProducerSpec
+    accumulator_names: dict[str, str]
+
+
+def _compile_wrapper_helper_functions(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    helper_name: str,
+    source_call: _SourceCallSite,
+) -> tuple[tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...], tuple[str, ...]]:
+    spec = _reduction_kernel_spec(inputs, lowering, helper_name, source_call)
+    wrapper_source = f"""
+def {spec.wrapper_name}({', '.join(spec.helper_args)}):
+    __batch = int({spec.source_producer.index_arg}.shape[0])
+    __seq = int({spec.source_producer.index_arg}.shape[1])
+    __dim = int({spec.source_producer.value_arg}.shape[1])
+    __out = torch.empty((__batch, __dim), device={spec.source_producer.value_arg}.device, dtype={spec.source_producer.value_arg}.dtype)
+    __block_d = min(64, triton.next_power_of_2(__dim))
+    __block_r = min(128, triton.next_power_of_2(__seq))
+    __grid = (__batch, triton.cdiv(__dim, __block_d))
+    {spec.kernel_name}[__grid]({', '.join((*spec.helper_args, '__out'))}, seq=__seq, dim=__dim, BLOCK_R=__block_r, BLOCK_D=__block_d)
+    return __out
+"""
+    wrapper = ast.parse(wrapper_source).body[0]
+    if not isinstance(wrapper, ast.FunctionDef):
+        raise UnsupportedSynthesisError("failed to build wrapper helper function")
+    kernel = _compile_reduction_kernel_function(spec)
+    return (kernel, wrapper), spec.helper_args
+
+
+def _reduction_kernel_spec(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    helper_name: str,
+    source_call: _SourceCallSite,
+) -> _ReductionKernelSpec:
+    if lowering.loop_program is None:
+        raise UnsupportedSynthesisError("Triton reduction helper synthesis requires a multi-stage delta program")
+    if len(lowering.subgraph.placeholders) == 0:
+        raise UnsupportedSynthesisError("Triton reduction helper delta has no placeholders")
+    if not lowering.placeholder_inputs:
+        raise UnsupportedSynthesisError("Triton reduction helper delta has no placeholder values")
+    source_shape = tuple(int(dim) for dim in lowering.placeholder_inputs[0].shape)
+    if len(source_shape) != 3:
+        raise UnsupportedSynthesisError(
+            f"Triton reduction helper currently requires rank-3 source values, got {source_shape}"
+        )
+
+    reductions = lowering.loop_program.reduction_stages
+    pointwise = lowering.loop_program.pointwise_stages
+    if not reductions:
+        raise UnsupportedSynthesisError("Triton reduction helper requires at least one reduction stage")
+    if len(pointwise) != 1:
+        raise UnsupportedSynthesisError(
+            f"Triton reduction helper requires one final pointwise stage, got {len(pointwise)}"
+        )
+    final_stage = pointwise[0]
+    if len(final_stage.var_ranges) != 2:
+        raise UnsupportedSynthesisError(
+            f"Triton reduction helper currently requires rank-2 output, got {final_stage.var_ranges}"
+        )
+
+    source_arg_count = _source_call_positional_tensor_arg_count(source_call)
+    source_arg_names = tuple(f"__source_arg{index}" for index in range(source_arg_count))
+    placeholder_names: list[str] = list(source_arg_names)
+    for placeholder in lowering.subgraph.placeholders[1:]:
+        arg_name = _external_tensor_arg_name(inputs, placeholder)
+        if arg_name is None:
+            raise UnsupportedSynthesisError(f"cannot bind wrapper helper input {placeholder!r}")
+        if arg_name in placeholder_names:
+            raise UnsupportedSynthesisError(f"duplicate wrapper helper input name {arg_name!r}")
+        placeholder_names.append(arg_name)
+
+    input_buffer_args: dict[str, str] = {}
+    input_buffer_shapes: dict[str, tuple[int, ...]] = {}
+    for input_buffer in final_stage.input_buffers:
+        if input_buffer.graph_arg_index == 0:
+            input_buffer_shapes[input_buffer.buffer_name] = tuple(int(dim) for dim in lowering.placeholder_inputs[0].shape)
+            continue
+        helper_arg_index = source_arg_count + input_buffer.graph_arg_index - 1
+        if helper_arg_index >= len(placeholder_names):
+            continue
+        input_buffer_args[input_buffer.buffer_name] = placeholder_names[helper_arg_index]
+        input_buffer_shapes[input_buffer.buffer_name] = tuple(
+            int(dim) for dim in lowering.placeholder_inputs[input_buffer.graph_arg_index].shape
+        )
+    if not input_buffer_args:
+        raise UnsupportedSynthesisError("Triton reduction helper cannot bind Inductor input buffers")
+    source_buffer = _source_placeholder_buffer(final_stage)
+    if source_buffer is None:
+        raise UnsupportedSynthesisError("Triton reduction helper cannot identify source output buffer")
+    source_producer = _source_producer_spec(inputs, lowering, source_call, source_arg_names, source_buffer)
+
+    for stage in reductions:
+        _validate_sum_reduction_stage(stage)
+    return _ReductionKernelSpec(
+        wrapper_name=helper_name,
+        kernel_name=f"{helper_name}_kernel",
+        helper_args=tuple(placeholder_names),
+        source_arg_count=source_arg_count,
+        input_buffer_args=input_buffer_args,
+        input_buffer_shapes=input_buffer_shapes,
+        source_producer=source_producer,
+        reductions=reductions,
+        final_stage=final_stage,
+    )
+
+
+def _validate_sum_reduction_stage(stage: InductorLoopBody) -> None:
+    value = stage.store_value
+    if not isinstance(value, InductorExpr) or value.op != "reduction" or len(value.args) != 4:
+        raise UnsupportedSynthesisError(f"unsupported reduction stage value: {_expr_debug(value)}")
+    if value.args[2] != "sum":
+        raise UnsupportedSynthesisError(f"unsupported reduction kind: {value.args[2]!r}")
+
+
+def _source_call_positional_tensor_arg_count(source_call: _SourceCallSite) -> int:
+    if len(source_call.call.args) < 2:
+        raise UnsupportedSynthesisError("fused source call replacement needs at least two positional inputs")
+    return len(source_call.call.args)
+
+
+def _source_placeholder_buffer(stage: InductorLoopBody) -> str | None:
+    for input_buffer in stage.input_buffers:
+        if input_buffer.graph_arg_index == 0:
+            return input_buffer.buffer_name
+    return None
+
+
+def _source_producer_spec(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    source_call: _SourceCallSite,
+    source_arg_names: tuple[str, ...],
+    source_buffer: str,
+) -> _SourceProducerSpec:
+    source_shape = tuple(int(dim) for dim in lowering.placeholder_inputs[0].shape)
+    if len(source_shape) != 3:
+        raise UnsupportedSynthesisError(f"fused source producer requires rank-3 source output, got {source_shape}")
+    if len(source_arg_names) < 2:
+        raise UnsupportedSynthesisError("fused source producer needs value and index source args")
+    value_shape = _source_call_actual_shape(inputs, source_call.call.args[0])
+    index_shape = _source_call_actual_shape(inputs, source_call.call.args[1])
+    if value_shape is None or index_shape is None:
+        raise UnsupportedSynthesisError("cannot infer source producer input shapes")
+    if len(value_shape) != 2 or len(index_shape) != 2:
+        raise UnsupportedSynthesisError(
+            f"fused source producer expects rank-2 value/index inputs, got {value_shape} and {index_shape}"
+        )
+    if index_shape != source_shape[:2] or value_shape[1] != source_shape[2]:
+        raise UnsupportedSynthesisError(
+            f"source call inputs {value_shape}, {index_shape} do not explain source output {source_shape}"
+        )
+    return _SourceProducerSpec(
+        buffer_name=source_buffer,
+        value_arg=source_arg_names[0],
+        index_arg=source_arg_names[1],
+        source_shape=(source_shape[0], source_shape[1], source_shape[2]),
+    )
+
+
+def _source_call_actual_shape(inputs: SynthesisInputs, expr: ast.expr) -> tuple[int, ...] | None:
+    names = sorted(_loaded_name_ids(expr))
+    if len(names) != 1:
+        return None
+    entrypoint = inputs.source_program.functions.get("run_kernmorph_source")
+    if entrypoint is None:
+        return None
+    arg_shapes = {
+        arg.arg: tuple(int(dim) for dim in value.shape)
+        for arg, value in zip(entrypoint.node.args.args, inputs.example_inputs, strict=False)
+        if torch.is_tensor(value)
+    }
+    return arg_shapes.get(names[0])
+
+
+def _loaded_name_ids(node: ast.AST) -> set[str]:
+    return {
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+    }
+
+
+def _compile_reduction_kernel_function(spec: _ReductionKernelSpec) -> ast.FunctionDef:
+    args = ", ".join((*spec.helper_args, "__out", "seq: tl.constexpr", "dim: tl.constexpr", "BLOCK_R: tl.constexpr", "BLOCK_D: tl.constexpr"))
+    lines = [
+        "@triton.jit",
+        f"def {spec.kernel_name}({args}):",
+        "    batch_id = tl.program_id(0)",
+        "    dim_block = tl.program_id(1)",
+        "    offs_d = dim_block * BLOCK_D + tl.arange(0, BLOCK_D)",
+        "    valid_d = offs_d < dim",
+    ]
+    accumulator_names = {stage.store_buffer: f"__acc_{stage.store_buffer}" for stage in spec.reductions}
+    for stage in spec.reductions:
+        lines.append(f"    {accumulator_names[stage.store_buffer]} = {_reduction_accumulator_init(stage, spec.final_stage)}")
+    lines.append("    for __r_start in range(0, seq, BLOCK_R):")
+    lines.append("        offs_r = __r_start + tl.arange(0, BLOCK_R)")
+    lines.append("        valid_r = offs_r < seq")
+    for stage in spec.reductions:
+        context = _triton_stage_context(spec, stage, accumulator_names)
+        reduction_expr = _triton_expr_to_ast(stage.store_value, context)
+        lines.append(
+            f"        {accumulator_names[stage.store_buffer]} += "
+            f"{ast.unparse(ast.fix_missing_locations(reduction_expr))}"
+        )
+
+    final_context = _triton_stage_context(spec, spec.final_stage, accumulator_names)
+    result_expr = _triton_expr_to_ast(spec.final_stage.store_value, final_context)
+    lines.append(f"    __result = {ast.unparse(ast.fix_missing_locations(result_expr))}")
+    lines.append("    tl.store(__out + batch_id * dim + offs_d, __result, mask=valid_d)")
+    module = ast.parse("\n".join(lines) + "\n")
+    function = module.body[0]
+    if not isinstance(function, ast.FunctionDef):
+        raise UnsupportedSynthesisError("failed to build Triton reduction kernel")
+    return function
+
+
+def _reduction_accumulator_init(stage: InductorLoopBody, final_stage: InductorLoopBody) -> str:
+    roles = _stage_symbol_roles(stage, final_stage)
+    if any(role == "inner" for role in roles.values()):
+        return "tl.zeros((BLOCK_D,), tl.float32)"
+    return "0.0"
+
+
+def _triton_stage_context(
+    spec: _ReductionKernelSpec,
+    stage: InductorLoopBody,
+    accumulator_names: dict[str, str],
+) -> _TritonStageContext:
+    roles = _stage_symbol_roles(stage, spec.final_stage)
+    has_inner = any(role == "inner" for role in roles.values())
+    has_reduce = any(role == "reduce" for role in roles.values())
+    symbols: dict[str, _StageSymbol] = {}
+    for symbol, role in roles.items():
+        if role == "batch":
+            symbols[symbol] = _StageSymbol(ast.Name(id="batch_id", ctx=ast.Load()), None, role)
+        elif role == "inner":
+            expr = _parse_expr("offs_d[None, :]") if has_reduce else ast.Name(id="offs_d", ctx=ast.Load())
+            mask = _parse_expr("valid_d[None, :]") if has_reduce else ast.Name(id="valid_d", ctx=ast.Load())
+            symbols[symbol] = _StageSymbol(expr, mask, role)
+        elif role == "reduce":
+            expr = _parse_expr("offs_r[:, None]") if has_inner else ast.Name(id="offs_r", ctx=ast.Load())
+            mask = _parse_expr("valid_r[:, None]") if has_inner else ast.Name(id="valid_r", ctx=ast.Load())
+            symbols[symbol] = _StageSymbol(expr, mask, role)
+        else:
+            raise UnsupportedSynthesisError(f"unsupported Triton stage symbol role: {role}")
+    return _TritonStageContext(
+        stage=stage,
+        symbols=symbols,
+        input_buffer_args=spec.input_buffer_args,
+        input_buffer_shapes=spec.input_buffer_shapes,
+        source_producer=spec.source_producer,
+        accumulator_names=accumulator_names,
+    )
+
+
+def _stage_symbol_roles(stage: InductorLoopBody, final_stage: InductorLoopBody) -> dict[str, str]:
+    final_symbols = sorted(final_stage.var_ranges, key=_symbol_sort_key)
+    if len(final_symbols) != 2:
+        raise UnsupportedSynthesisError(f"Triton reduction helper requires two final symbols, got {final_symbols}")
+    roles: dict[str, str] = {}
+    store_symbols = set(_affine_terms(_index_expr_source(stage.store_index))[0])
+    for symbol in sorted(stage.var_ranges, key=_symbol_sort_key):
+        if symbol in store_symbols and symbol == final_symbols[0]:
+            roles[symbol] = "batch"
+        elif symbol in store_symbols and symbol == final_symbols[1]:
+            roles[symbol] = "inner"
+        elif symbol not in store_symbols:
+            roles[symbol] = "reduce"
+        else:
+            raise UnsupportedSynthesisError(f"cannot bind stage symbol {symbol!r} in store index {stage.store_index}")
+    return roles
+
+
+def _triton_expr_to_ast(expr: InductorExpr | object, context: _TritonStageContext) -> ast.expr:
+    if not isinstance(expr, InductorExpr):
+        return _literal_expr(expr)
+    if expr.op == "constant" and len(expr.args) == 1:
+        return _literal_expr(expr.args[0])
+    if expr.op == "index" and len(expr.args) == 1:
+        symbol = str(expr.args[0])
+        if symbol not in context.symbols:
+            raise UnsupportedSynthesisError(f"unbound Triton index symbol: {symbol}")
+        return copy.deepcopy(context.symbols[symbol].expr)
+    if expr.op == "load" and len(expr.args) == 2:
+        buffer = str(expr.args[0])
+        if buffer in context.accumulator_names:
+            return ast.Name(id=context.accumulator_names[buffer], ctx=ast.Load())
+        if buffer == context.source_producer.buffer_name:
+            return _source_producer_load_expr(expr.args[1], context)
+        pointer, mask = _triton_load_pointer_and_mask(buffer, expr.args[1], context)
+        keywords = [ast.keyword(arg="mask", value=mask), ast.keyword(arg="other", value=ast.Constant(value=0.0))]
+        load = ast.Call(func=_parse_expr("tl.load"), args=[pointer], keywords=keywords)
+        return ast.Call(func=ast.Attribute(value=load, attr="to", ctx=ast.Load()), args=[_parse_expr("tl.float32")], keywords=[])
+    if expr.op == "reduction" and len(expr.args) == 4:
+        if expr.args[2] != "sum":
+            raise UnsupportedSynthesisError(f"unsupported Triton reduction op: {expr.args[2]!r}")
+        return ast.Call(
+            func=_parse_expr("tl.sum"),
+            args=[_triton_expr_to_ast(expr.args[3], context)],
+            keywords=[ast.keyword(arg="axis", value=ast.Constant(value=0))],
+        )
+    if expr.op == "to_dtype" and len(expr.args) == 2:
+        return ast.Call(
+            func=ast.Attribute(value=_triton_expr_to_ast(expr.args[0], context), attr="to", ctx=ast.Load()),
+            args=[_delta_dtype_to_ast(expr.args[1])],
+            keywords=[],
+        )
+    if expr.op in {"add", "sub", "mul", "truediv"} and len(expr.args) == 2:
+        return ast.BinOp(
+            left=_triton_expr_to_ast(expr.args[0], context),
+            op=_binary_operator(expr.op),
+            right=_triton_expr_to_ast(expr.args[1], context),
+        )
+    if expr.op in {"maximum", "minimum"} and len(expr.args) == 2:
+        return ast.Call(
+            func=_parse_expr("tl.maximum" if expr.op == "maximum" else "tl.minimum"),
+            args=[_triton_expr_to_ast(expr.args[0], context), _triton_expr_to_ast(expr.args[1], context)],
+            keywords=[],
+        )
+    raise UnsupportedSynthesisError(f"unsupported Triton reduction expression op: {expr.op}")
+
+
+def _source_producer_load_expr(
+    index: InductorExpr | object,
+    context: _TritonStageContext,
+) -> ast.expr:
+    axis_symbols = _axis_symbols_for_linear_index(
+        _index_expr_source(index),
+        context.source_producer.source_shape,
+    )
+    roles = [context.symbols[symbol].role for symbol in axis_symbols]
+    if roles != ["batch", "reduce", "inner"]:
+        raise UnsupportedSynthesisError(f"unsupported source producer axis roles: {roles}")
+    token_ptr = ast.BinOp(
+        left=ast.Name(id=context.source_producer.index_arg, ctx=ast.Load()),
+        op=ast.Add(),
+        right=_parse_expr("batch_id * seq + offs_r[:, None]"),
+    )
+    token = ast.Call(
+        func=_parse_expr("tl.load"),
+        args=[token_ptr],
+        keywords=[
+            ast.keyword(arg="mask", value=_parse_expr("valid_r[:, None]")),
+            ast.keyword(arg="other", value=ast.Constant(value=0)),
+        ],
+    )
+    value_ptr = ast.BinOp(
+        left=ast.Name(id=context.source_producer.value_arg, ctx=ast.Load()),
+        op=ast.Add(),
+        right=ast.BinOp(
+            left=ast.BinOp(left=token, op=ast.Mult(), right=ast.Name(id="dim", ctx=ast.Load())),
+            op=ast.Add(),
+            right=_parse_expr("offs_d[None, :]"),
+        ),
+    )
+    value = ast.Call(
+        func=_parse_expr("tl.load"),
+        args=[value_ptr],
+        keywords=[
+            ast.keyword(arg="mask", value=_parse_expr("valid_r[:, None] & valid_d[None, :]")),
+            ast.keyword(arg="other", value=ast.Constant(value=0.0)),
+        ],
+    )
+    return ast.Call(func=ast.Attribute(value=value, attr="to", ctx=ast.Load()), args=[_parse_expr("tl.float32")], keywords=[])
+
+
+def _triton_load_pointer_and_mask(
+    buffer: str,
+    index: InductorExpr | object,
+    context: _TritonStageContext,
+) -> tuple[ast.expr, ast.expr]:
+    arg_name = context.input_buffer_args.get(buffer)
+    shape = context.input_buffer_shapes.get(buffer)
+    if arg_name is None or shape is None:
+        raise UnsupportedSynthesisError(f"cannot bind Triton load buffer {buffer!r}")
+    axis_symbols = _axis_symbols_for_linear_index(_index_expr_source(index), shape)
+    axis_roles = [context.symbols[symbol].role for symbol in axis_symbols]
+    offset = _dynamic_tensor_offset(arg_name, axis_symbols, axis_roles, context)
+    mask = _combined_axis_mask(axis_symbols, context)
+    return offset, mask
+
+
+def _axis_symbols_for_linear_index(index_source: str, shape: tuple[int, ...]) -> list[str]:
+    coeffs, constant = _affine_terms(index_source)
+    if constant != 0:
+        raise UnsupportedSynthesisError(f"non-zero load index constants are not supported yet: {index_source!r}")
+    strides = _row_major_strides(shape)
+    axis_symbols: list[str | None] = [None] * len(shape)
+    for symbol, coeff in coeffs.items():
+        matches = [axis for axis, stride in enumerate(strides) if stride == coeff]
+        if len(matches) != 1:
+            raise UnsupportedSynthesisError(
+                f"cannot map index coefficient {coeff} for {symbol!r} onto shape {shape}"
+            )
+        axis = matches[0]
+        if axis_symbols[axis] is not None:
+            raise UnsupportedSynthesisError(f"multiple symbols map to tensor axis {axis} in {index_source!r}")
+        axis_symbols[axis] = symbol
+    if any(symbol is None for symbol in axis_symbols):
+        raise UnsupportedSynthesisError(f"index {index_source!r} does not cover shape {shape}")
+    return [symbol for symbol in axis_symbols if symbol is not None]
+
+
+def _dynamic_tensor_offset(
+    arg_name: str,
+    axis_symbols: list[str],
+    axis_roles: list[str],
+    context: _TritonStageContext,
+) -> ast.expr:
+    terms: list[ast.expr] = []
+    for axis, symbol in enumerate(axis_symbols):
+        coord = copy.deepcopy(context.symbols[symbol].expr)
+        stride = _dynamic_stride_expr(axis_roles[axis + 1 :])
+        if stride is not None:
+            coord = ast.BinOp(left=coord, op=ast.Mult(), right=stride)
+        terms.append(coord)
+    if not terms:
+        return ast.Name(id=arg_name, ctx=ast.Load())
+    offset = terms[0]
+    for term in terms[1:]:
+        offset = ast.BinOp(left=offset, op=ast.Add(), right=term)
+    return ast.BinOp(left=ast.Name(id=arg_name, ctx=ast.Load()), op=ast.Add(), right=offset)
+
+
+def _dynamic_stride_expr(trailing_roles: list[str]) -> ast.expr | None:
+    factors = [_size_expr_for_role(role) for role in trailing_roles]
+    if not factors:
+        return None
+    result = factors[0]
+    for factor in factors[1:]:
+        result = ast.BinOp(left=result, op=ast.Mult(), right=factor)
+    return result
+
+
+def _size_expr_for_role(role: str) -> ast.expr:
+    if role == "batch":
+        raise UnsupportedSynthesisError("batch-sized trailing strides are not supported in Triton reduction helper")
+    if role == "reduce":
+        return ast.Name(id="seq", ctx=ast.Load())
+    if role == "inner":
+        return ast.Name(id="dim", ctx=ast.Load())
+    raise UnsupportedSynthesisError(f"unsupported tensor axis role: {role}")
+
+
+def _combined_axis_mask(axis_symbols: list[str], context: _TritonStageContext) -> ast.expr:
+    masks = [context.symbols[symbol].mask for symbol in axis_symbols if context.symbols[symbol].mask is not None]
+    if not masks:
+        return ast.Constant(value=True)
+    mask = copy.deepcopy(masks[0])
+    for item in masks[1:]:
+        mask = ast.BinOp(left=mask, op=ast.BitAnd(), right=copy.deepcopy(item))
+    return mask
+
+
+def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides: list[int] = []
+    stride = 1
+    for dim in reversed(shape):
+        strides.append(stride)
+        stride *= dim
+    return tuple(reversed(strides))
+
+
+def _index_expr_source(index: InductorExpr | object) -> str:
+    if isinstance(index, InductorExpr) and index.op == "index" and len(index.args) == 1:
+        return str(index.args[0])
+    if isinstance(index, str):
+        return index
+    if isinstance(index, int):
+        return str(index)
+    raise UnsupportedSynthesisError(f"unsupported Inductor index expression: {_expr_debug(index)}")
+
+
+def _affine_terms(source: str) -> tuple[dict[str, int], int]:
+    try:
+        parsed = ast.parse(source, mode="eval").body
+    except SyntaxError as exc:
+        raise UnsupportedSynthesisError(f"unsupported affine index syntax: {source!r}") from exc
+    return _affine_terms_from_ast(parsed)
+
+
+def _affine_terms_from_ast(node: ast.AST) -> tuple[dict[str, int], int]:
+    if isinstance(node, ast.Name):
+        return {node.id: 1}, 0
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return {}, int(node.value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+        left, left_const = _affine_terms_from_ast(node.left)
+        right, right_const = _affine_terms_from_ast(node.right)
+        sign = -1 if isinstance(node.op, ast.Sub) else 1
+        result = dict(left)
+        for symbol, coeff in right.items():
+            result[symbol] = result.get(symbol, 0) + sign * coeff
+        return result, left_const + sign * right_const
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        if isinstance(node.left, ast.Constant) and isinstance(node.left.value, int) and isinstance(node.right, ast.Name):
+            return {node.right.id: int(node.left.value)}, 0
+        if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and isinstance(node.left, ast.Name):
+            return {node.left.id: int(node.right.value)}, 0
+    raise UnsupportedSynthesisError(f"unsupported affine index node: {ast.dump(node)}")
+
+
+def _symbol_sort_key(symbol: str) -> tuple[str, int | str]:
+    prefix = "".join(char for char in symbol if not char.isdigit())
+    suffix = symbol[len(prefix):]
+    return prefix, int(suffix) if suffix.isdigit() else suffix
+
+
+def _expr_debug(value: object) -> str:
+    if isinstance(value, InductorExpr):
+        return repr(value.to_dict())
+    return repr(value)
+
+
+def _entrypoint_return_call_site(inputs: SynthesisInputs) -> _SourceCallSite | None:
+    entrypoint = inputs.source_program.functions.get("run_kernmorph_source")
+    if entrypoint is None:
+        return None
+    for stmt in _statements_in_execution_order(entrypoint.node.body):
+        if not isinstance(stmt, ast.Return) or not isinstance(stmt.value, ast.Call):
+            continue
+        node_id = get_source_node_id(stmt)
+        expr_id = get_source_expr_id(stmt.value) or get_source_node_id(stmt.value)
+        if node_id is None or expr_id is None:
+            continue
+        call = copy.deepcopy(stmt.value)
+        return _SourceCallSite(
+            slot=SourceValueSlot(
+                producer_node_id=node_id,
+                slot_node_id=expr_id,
+                value_name=ast.unparse(ast.fix_missing_locations(copy.deepcopy(stmt.value))),
+                value_expr=call,
+            ),
+            call=call,
+        )
+    return None
 
 
 def _compile_delta_helper_function(helper_name: str, computation: DeltaComputation) -> ast.FunctionDef:
@@ -1795,6 +2458,16 @@ def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) 
     if expr.op in {"tanh", "sigmoid", "exp", "erf", "relu"} and len(expr.args) == 1:
         return _unary_math_expr_to_ast(expr.op, _delta_expr_to_ast(expr.args[0], bindings))
 
+    if expr.op in {"maximum", "minimum"} and len(expr.args) == 2:
+        return ast.Call(
+            func=_parse_expr("tl.maximum" if expr.op == "maximum" else "tl.minimum"),
+            args=[
+                _delta_expr_to_ast(expr.args[0], bindings),
+                _delta_expr_to_ast(expr.args[1], bindings),
+            ],
+            keywords=[],
+        )
+
     if expr.op in {"le", "lt", "ge", "gt", "eq"} and len(expr.args) == 2:
         return ast.Compare(
             left=_delta_expr_to_ast(expr.args[0], bindings),
@@ -2108,6 +2781,8 @@ def _delta_dtype_to_ast(value: object) -> ast.expr:
 def _literal_expr(value: object) -> ast.expr:
     if value == float("-inf"):
         return _parse_expr('-float("inf")')
+    if isinstance(value, torch.dtype):
+        return _parse_expr(str(value))
     return ast.Constant(value=value)
 
 

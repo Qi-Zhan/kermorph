@@ -43,6 +43,10 @@ class DeltaComputation:
 
 def compile_loop_body_delta(loop_body: InductorLoopBody) -> DeltaComputation:
     """Compile an Inductor LoopBody store expression into generic delta IR."""
+    if loop_body.store_kind != "store":
+        raise UnsupportedDeltaSemanticsError(
+            f"unsupported Inductor LoopBody store kind for scalar delta: {loop_body.store_kind}"
+        )
     return DeltaComputation(
         store_buffer=loop_body.store_buffer,
         store_index=_compile_value(loop_body.store_index),
@@ -87,6 +91,8 @@ def _compile_value(value: Any) -> DeltaExpr | Any:
         "sub": 2,
         "mul": 2,
         "truediv": 2,
+        "maximum": 2,
+        "minimum": 2,
         "logical_and": 2,
         "logical_or": 2,
         "bitwise_and": 2,

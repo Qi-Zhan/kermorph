@@ -9,7 +9,7 @@ import torch
 from torch.fx import Graph, GraphModule, Node
 
 from kernmorph.graph_diff import OverlayGraph
-from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody
+from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody, InductorProgram
 
 
 class UnsupportedViewLoweringError(RuntimeError):
@@ -75,6 +75,8 @@ class DeltaLowering:
     placeholder_inputs: tuple[torch.Tensor, ...] = ()
     # Object-level LoopBody when Inductor lowering succeeds.
     loop_body: InductorLoopBody | None = None
+    # Multi-stage Inductor program when the delta uses reductions or temporaries.
+    loop_program: InductorProgram | None = None
     status: str = "unavailable"
     reason: str | None = None
 
@@ -96,6 +98,8 @@ class DeltaLowering:
             result["reason"] = self.reason
         if self.loop_body is not None:
             result["inductor_loop"] = self.loop_body.summary()
+        if self.loop_program is not None:
+            result["inductor_program"] = self.loop_program.summary()
         return result
 
 
