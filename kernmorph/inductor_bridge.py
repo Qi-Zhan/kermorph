@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import operator
 import os
+import ast as py_ast
 import tempfile
 from dataclasses import dataclass
 from typing import Any
@@ -36,12 +37,19 @@ class InductorInputBuffer:
 
     buffer_name: str
     graph_arg_index: int
+    shape: tuple[str, ...] = ()
+    dtype: str | None = None
 
     def summary(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "buffer": self.buffer_name,
             "graph_arg_index": self.graph_arg_index,
         }
+        if self.shape:
+            result["shape"] = list(self.shape)
+        if self.dtype is not None:
+            result["dtype"] = self.dtype
+        return result
 
 
 @dataclass(frozen=True)
@@ -134,10 +142,13 @@ def compile_fx_with_inductor_program(
         buffer_name = getattr(original_input, "name", None)
         if buffer_name is not None and buffer_name not in seen_input_buffers:
             seen_input_buffers.add(buffer_name)
+            shape, dtype = _input_buffer_signature(original_input)
             captured_input_buffers.append(
                 InductorInputBuffer(
                     buffer_name=str(buffer_name),
                     graph_arg_index=len(captured_input_buffers),
+                    shape=shape,
+                    dtype=dtype,
                 )
             )
         return result
@@ -194,6 +205,7 @@ def loop_body_from_inductor_object(
     index_defs = {name: str(expr) for name, expr in loop_body.indexing_exprs.items()}
     var_ranges = {str(symbol): str(size) for symbol, size in loop_body.var_ranges.items()}
     env: dict[torch.fx.Node, Any] = {}
+    indirect_defs: dict[str, Any] = {}
 
     for node in loop_body.root_block.graph.nodes:
         if node.op == "placeholder":
@@ -201,7 +213,13 @@ def loop_body_from_inductor_object(
             continue
         if node.op == "call_module" and node.target == "get_index":
             index_name = str(node.args[0])
-            env[node] = InductorExpr("index", (index_defs.get(index_name, index_name),))
+            env[node] = _index_expr(index_defs.get(index_name, index_name), indirect_defs)
+            continue
+        if node.op == "call_module" and str(node.target).startswith("set_indirect"):
+            if len(node.args) != 1:
+                raise InductorBridgeError(f"unexpected Inductor indirect binding args: {node.target}")
+            indirect_defs[str(node.target).removeprefix("set_")] = _resolve_arg(node.args[0], env)
+            env[node] = indirect_defs[str(node.target).removeprefix("set_")]
             continue
         if node.op == "call_method":
             env[node] = _expr_from_call_method(node, env)
@@ -242,6 +260,16 @@ def _loop_body_from_scheduler_node(
 ) -> InductorLoopBody:
     name = node.get_name() if hasattr(node, "get_name") else None
     return loop_body_from_inductor_object(node._body, kernel_name=name, input_buffers=input_buffers)
+
+
+def _input_buffer_signature(input_buffer: Any) -> tuple[tuple[str, ...], str | None]:
+    layout = getattr(input_buffer, "layout", None)
+    if layout is None:
+        return (), None
+    size = getattr(layout, "size", None)
+    dtype = getattr(layout, "dtype", None)
+    shape = tuple(str(dim) for dim in size) if size is not None else ()
+    return shape, str(dtype) if dtype is not None else None
 
 
 def _expr_from_call_method(node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> Any:
@@ -292,6 +320,54 @@ def _expr_from_call_function(node: torch.fx.Node, env: dict[torch.fx.Node, Any])
     if op is None:
         raise InductorBridgeError(f"unsupported Inductor LoopBody call_function: {node.target}")
     return InductorExpr(op, tuple(_resolve_arg(arg, env) for arg in node.args))
+
+
+def _index_expr(source: str, indirect_defs: dict[str, Any]) -> Any:
+    if not indirect_defs or not any(name in source for name in indirect_defs):
+        return InductorExpr("index", (source,))
+    try:
+        parsed = py_ast.parse(source, mode="eval").body
+    except SyntaxError as exc:
+        raise InductorBridgeError(f"unsupported Inductor index expression syntax: {source!r}") from exc
+    return _index_ast_expr(parsed, indirect_defs)
+
+
+def _index_ast_expr(node: py_ast.AST, indirect_defs: dict[str, Any]) -> Any:
+    if isinstance(node, py_ast.Name):
+        if node.id in indirect_defs:
+            return indirect_defs[node.id]
+        return InductorExpr("index", (node.id,))
+    if isinstance(node, py_ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, py_ast.UnaryOp) and isinstance(node.op, py_ast.USub):
+        operand = _index_ast_expr(node.operand, indirect_defs)
+        if isinstance(operand, (int, float)):
+            return -operand
+        return InductorExpr("neg", (operand,))
+    if isinstance(node, py_ast.BinOp):
+        op = _index_binary_op(node.op)
+        return InductorExpr(
+            op,
+            (
+                _index_ast_expr(node.left, indirect_defs),
+                _index_ast_expr(node.right, indirect_defs),
+            ),
+        )
+    raise InductorBridgeError(f"unsupported Inductor index expression node: {py_ast.dump(node)}")
+
+
+def _index_binary_op(op: py_ast.operator) -> str:
+    mapping: dict[type[py_ast.operator], str] = {
+        py_ast.Add: "add",
+        py_ast.Sub: "sub",
+        py_ast.Mult: "mul",
+        py_ast.FloorDiv: "floordiv",
+        py_ast.Mod: "mod",
+    }
+    result = mapping.get(type(op))
+    if result is None:
+        raise InductorBridgeError(f"unsupported Inductor index binary op: {type(op).__name__}")
+    return result
 
 
 def _resolve_arg(value: Any, env: dict[torch.fx.Node, Any]) -> Any:

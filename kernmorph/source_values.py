@@ -25,6 +25,27 @@ class SourceArgumentValue:
     caller_expr: py_ast.expr
 
 
+@dataclass(frozen=True)
+class SourceValueEdge:
+    """One source value-flow edge that can be cut and reconnected."""
+
+    kernel_name: str
+    slot: SourceValueSlot
+    placement: str
+    axis_exprs: tuple[py_ast.expr, ...]
+    source_values_by_external_arg: tuple[tuple[str, py_ast.expr], ...] = ()
+    kernel_param_by_external_arg: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class SourceKernelValueFlow:
+    """A loop-local source value-flow site with input and continuation edges."""
+
+    kernel_name: str
+    input_edges: tuple[SourceValueEdge, ...]
+    output_edge: SourceValueEdge
+
+
 class SourceValueGraph:
     """SSA-ish source value graph used to enumerate expression-level slots."""
 
@@ -132,6 +153,14 @@ class SourceValueGraph:
                     seen,
                 ):
                     yield slot
+
+    def kernel_loop_value_flows(self) -> Iterable[SourceKernelValueFlow]:
+        """Enumerate source-kernel loop value-flow sites without target-specific patterns."""
+
+        for kernel in self.source_program.kernels.values():
+            if not kernel.launched_from_entrypoint:
+                continue
+            yield from self._kernel_loop_value_flows(kernel.name, kernel.node.body)
 
     def argument_values_for_function(self, function_name: str) -> dict[str, tuple[SourceArgumentValue, ...]]:
         cached = self._argument_values.get(function_name)
@@ -283,9 +312,420 @@ class SourceValueGraph:
             if slot is not None:
                 yield slot
 
+    def _kernel_loop_value_flows(
+        self,
+        kernel_name: str,
+        statements: list[py_ast.stmt],
+    ) -> Iterable[SourceKernelValueFlow]:
+        prefix: list[py_ast.stmt] = []
+        for index, stmt in enumerate(statements):
+            if isinstance(stmt, py_ast.For):
+                flow = self._kernel_loop_value_flow(
+                    kernel_name,
+                    stmt,
+                    prefix,
+                    statements[index + 1 :],
+                )
+                if flow is not None:
+                    yield flow
+                yield from self._kernel_loop_value_flows(kernel_name, stmt.body)
+                yield from self._kernel_loop_value_flows(kernel_name, stmt.orelse)
+            elif isinstance(stmt, (py_ast.While, py_ast.If)):
+                yield from self._kernel_loop_value_flows(kernel_name, stmt.body)
+                yield from self._kernel_loop_value_flows(kernel_name, stmt.orelse)
+            elif isinstance(stmt, (py_ast.With, py_ast.AsyncWith)):
+                yield from self._kernel_loop_value_flows(kernel_name, stmt.body)
+            elif isinstance(stmt, py_ast.Try):
+                for body in (stmt.body, stmt.orelse, stmt.finalbody, *(handler.body for handler in stmt.handlers)):
+                    yield from self._kernel_loop_value_flows(kernel_name, body)
+            prefix.append(stmt)
+
+    def _kernel_loop_value_flow(
+        self,
+        kernel_name: str,
+        loop: py_ast.For,
+        pre_loop_statements: list[py_ast.stmt],
+        post_loop_statements: list[py_ast.stmt],
+    ) -> SourceKernelValueFlow | None:
+        if not isinstance(loop.target, py_ast.Name) or not _is_tl_range_call(loop.iter):
+            return None
+
+        store = _first_store_with_resolved_pointer(post_loop_statements)
+        if store is None:
+            return None
+        store_call, _ = store
+        store_id = get_source_node_id(store_call) or f"kernel:{kernel_name}/body/store"
+
+        kernel_param_by_external_arg = _kernel_param_by_external_arg_map(self.source_program, kernel_name)
+        external_arg_by_kernel_param = {parameter: arg for arg, parameter in kernel_param_by_external_arg.items()}
+
+        input_edges: list[SourceValueEdge] = []
+        loop_statements = list(loop.body)
+        for index, stmt in enumerate(loop_statements):
+            if not isinstance(stmt, py_ast.AugAssign):
+                continue
+            if not isinstance(stmt.target, py_ast.Name) or not isinstance(stmt.value, py_ast.Call):
+                continue
+
+            source_statements = [*pre_loop_statements, *loop_statements[:index]]
+            accumulator_node_id = get_source_node_id(stmt) or f"kernel:{kernel_name}/body/loop:acc"
+            output_edge = _source_output_edge(
+                kernel_name,
+                stmt.target.id,
+                accumulator_node_id,
+                store_id,
+                store_call,
+                kernel_param_by_external_arg,
+            )
+            if output_edge is None:
+                continue
+
+            for arg in stmt.value.args:
+                edge = _source_call_arg_edge(
+                    kernel_name,
+                    stmt,
+                    arg,
+                    source_statements,
+                    external_arg_by_kernel_param,
+                    kernel_param_by_external_arg,
+                )
+                if edge is not None:
+                    input_edges.append(edge)
+
+            if input_edges:
+                return SourceKernelValueFlow(
+                    kernel_name=kernel_name,
+                    input_edges=tuple(input_edges),
+                    output_edge=output_edge,
+                )
+        return None
+
 
 def build_source_value_graph(source_program: SourceProgram) -> SourceValueGraph:
     return SourceValueGraph(source_program)
+
+
+def _source_call_arg_edge(
+    kernel_name: str,
+    stmt: py_ast.AugAssign,
+    arg: py_ast.expr,
+    source_statements: list[py_ast.stmt],
+    external_arg_by_kernel_param: dict[str, str],
+    kernel_param_by_external_arg: dict[str, str],
+) -> SourceValueEdge | None:
+    slot_node_id = get_source_expr_id(arg) or get_source_node_id(arg)
+    if slot_node_id is None:
+        return None
+    try:
+        axis_exprs = tuple(_source_value_axis_exprs(source_statements, arg))
+    except ValueError:
+        return None
+    node_id = get_source_node_id(stmt) or f"kernel:{kernel_name}/body/loop:value"
+    value_expr = copy.deepcopy(arg)
+    source_values = _source_values_by_external_arg(source_statements, arg, external_arg_by_kernel_param)
+    return SourceValueEdge(
+        kernel_name=kernel_name,
+        slot=SourceValueSlot(
+            producer_node_id=node_id,
+            slot_node_id=slot_node_id,
+            value_name=_unparse_expr(value_expr),
+            value_expr=value_expr,
+        ),
+        placement="replace_expr",
+        axis_exprs=axis_exprs,
+        source_values_by_external_arg=tuple(sorted(source_values.items())),
+        kernel_param_by_external_arg=tuple(sorted(kernel_param_by_external_arg.items())),
+    )
+
+
+def _source_output_edge(
+    kernel_name: str,
+    accumulator_name: str,
+    accumulator_node_id: SourceNodeId,
+    store_id: SourceNodeId,
+    store_call: py_ast.Call,
+    kernel_param_by_external_arg: dict[str, str],
+) -> SourceValueEdge | None:
+    try:
+        axis_exprs = tuple(_source_kernel_store_axis_exprs(store_call))
+    except ValueError:
+        return None
+    return SourceValueEdge(
+        kernel_name=kernel_name,
+        slot=SourceValueSlot(
+            producer_node_id=accumulator_node_id,
+            consumer_node_id=store_id,
+            value_name=accumulator_name,
+            value_expr=py_ast.Name(id=accumulator_name, ctx=py_ast.Load()),
+        ),
+        placement="before_consumer",
+        axis_exprs=axis_exprs,
+        kernel_param_by_external_arg=tuple(sorted(kernel_param_by_external_arg.items())),
+    )
+
+
+def _source_value_axis_exprs(
+    source_statements: list[py_ast.stmt],
+    expr: py_ast.expr,
+) -> list[py_ast.expr]:
+    env: dict[str, py_ast.expr] = {}
+    for stmt in source_statements:
+        _update_simple_assignment_env(env, stmt)
+    for node in py_ast.walk(expr):
+        if not isinstance(node, py_ast.Name) or not isinstance(node.ctx, py_ast.Load):
+            continue
+        value = env.get(node.id)
+        if value is None:
+            continue
+        axes = _axis_exprs_from_loaded_value(value)
+        if len(axes) >= 2:
+            return axes
+    raise ValueError("cannot infer source value axes")
+
+
+def _axis_exprs_from_loaded_value(expr: py_ast.expr) -> list[py_ast.expr]:
+    for call in _calls_named(expr, "tl.load"):
+        if not call.args:
+            continue
+        offset = _pointer_offset(call.args[0])
+        if offset is None:
+            continue
+        axes = _axis_exprs_from_offset(offset)
+        if axes:
+            return axes
+    return []
+
+
+def _source_kernel_store_axis_exprs(store_call: py_ast.Call) -> list[py_ast.expr]:
+    if not store_call.args:
+        raise ValueError("cannot find tl.store pointer")
+    pointer = copy.deepcopy(store_call.args[0])
+    offset = _pointer_offset(pointer)
+    if offset is None:
+        raise ValueError("cannot recover store offset")
+    axes = _axis_exprs_from_offset(offset)
+    if not axes:
+        raise ValueError("cannot recover store axes")
+    return axes
+
+
+def _axis_exprs_from_offset(expr: py_ast.expr) -> list[py_ast.expr]:
+    if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, (py_ast.Add, py_ast.Sub)):
+        return [*_axis_exprs_from_offset(expr.left), *_axis_exprs_from_offset(expr.right)]
+    if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.Mult):
+        left = _axis_exprs_from_offset(expr.left)
+        right = _axis_exprs_from_offset(expr.right)
+        if left and not right:
+            return left
+        if right and not left:
+            return right
+        return left + right
+    if _is_axis_coordinate_expr(expr):
+        return [copy.deepcopy(expr)]
+    return []
+
+
+def _is_axis_coordinate_expr(expr: py_ast.expr) -> bool:
+    if isinstance(expr, py_ast.Subscript):
+        return True
+    if isinstance(expr, py_ast.Name):
+        return not expr.id.isupper()
+    return False
+
+
+def _source_values_by_external_arg(
+    source_statements: list[py_ast.stmt],
+    expr: py_ast.expr,
+    external_arg_by_kernel_param: dict[str, str],
+) -> dict[str, py_ast.expr]:
+    external_to_expr: dict[str, py_ast.expr] = {}
+    env: dict[str, py_ast.expr] = {}
+    for stmt in source_statements:
+        _update_simple_assignment_env(env, stmt)
+    for value_expr in _source_value_subexpressions(expr, env):
+        resolved = _resolve_expr_aliases(value_expr, env, preserve_names=set())
+        root_args = _source_expr_root_external_args(resolved, external_arg_by_kernel_param)
+        if len(root_args) == 1:
+            external_to_expr.setdefault(root_args[0], copy.deepcopy(value_expr))
+    return external_to_expr
+
+
+def _source_value_subexpressions(expr: py_ast.expr, env: dict[str, py_ast.expr]) -> Iterable[py_ast.expr]:
+    for node in py_ast.walk(expr):
+        if not isinstance(node, py_ast.expr):
+            continue
+        names = _used_names(node)
+        if names and names <= set(env):
+            yield copy.deepcopy(node)
+
+
+def _source_expr_root_external_args(
+    expr: py_ast.expr,
+    external_arg_by_kernel_param: dict[str, str],
+) -> tuple[str, ...]:
+    result: set[str] = set()
+    for call in _calls_named(expr, "tl.load"):
+        if not call.args:
+            continue
+        root = _pointer_root_name(call.args[0])
+        if root is not None and root in external_arg_by_kernel_param:
+            result.add(external_arg_by_kernel_param[root])
+    return tuple(sorted(result))
+
+
+def _kernel_param_by_external_arg_map(source_program: SourceProgram, kernel_name: str) -> dict[str, str]:
+    kernel = source_program.kernels.get(kernel_name)
+    entrypoint = source_program.functions.get("run_kernmorph_source")
+    if kernel is None or entrypoint is None:
+        return {}
+    launch = _first_launch_call(entrypoint.node.body, kernel_name)
+    if launch is None:
+        return {}
+    dependency_env = _entrypoint_dependencies_before_launch(entrypoint.node.body, launch)
+    parameter_names = _positional_arg_names(kernel.node)
+    result: dict[str, str] = {}
+    for parameter, actual in zip(parameter_names, launch.args, strict=False):
+        deps = _expr_dependencies(actual, dependency_env)
+        if len(deps) == 1:
+            result.setdefault(next(iter(deps)), parameter)
+    return result
+
+
+def _first_store_with_resolved_pointer(
+    statements: list[py_ast.stmt],
+) -> tuple[py_ast.Call, py_ast.expr] | None:
+    env: dict[str, py_ast.expr] = {}
+    for stmt in statements:
+        for call in _calls_named(stmt, "tl.store"):
+            if not call.args:
+                continue
+            return call, _resolve_expr_aliases(call.args[0], env)
+        _update_simple_assignment_env(env, stmt)
+    return None
+
+
+def _update_simple_assignment_env(env: dict[str, py_ast.expr], stmt: py_ast.stmt) -> None:
+    if not isinstance(stmt, py_ast.Assign) or len(stmt.targets) != 1:
+        return
+    target = stmt.targets[0]
+    if not isinstance(target, py_ast.Name):
+        return
+    env[target.id] = copy.deepcopy(stmt.value)
+
+
+def _resolve_expr_aliases(
+    expr: py_ast.expr,
+    env: dict[str, py_ast.expr],
+    preserve_names: set[str] | None = None,
+) -> py_ast.expr:
+    preserve = preserve_names or set()
+
+    class Resolver(py_ast.NodeTransformer):
+        def __init__(self) -> None:
+            self.stack: list[str] = []
+
+        def visit_Name(self, node: py_ast.Name):
+            if (
+                not isinstance(node.ctx, py_ast.Load)
+                or node.id in preserve
+                or node.id not in env
+                or node.id in self.stack
+            ):
+                return node
+            self.stack.append(node.id)
+            try:
+                replacement = self.visit(copy.deepcopy(env[node.id]))
+            finally:
+                self.stack.pop()
+            return py_ast.copy_location(replacement, node)
+
+    resolved = Resolver().visit(copy.deepcopy(expr))
+    if not isinstance(resolved, py_ast.expr):
+        raise ValueError("source pointer alias did not resolve to an expression")
+    return resolved
+
+
+def _calls_named(
+    node: py_ast.AST,
+    call_name: str,
+) -> Iterable[py_ast.Call]:
+    for child in py_ast.walk(node):
+        if isinstance(child, py_ast.Call) and _call_name(child.func) == call_name:
+            yield child
+
+
+def _first_launch_call(
+    statements: list[py_ast.stmt],
+    kernel_name: str,
+) -> py_ast.Call | None:
+    for stmt in statements:
+        for node in py_ast.walk(stmt):
+            if isinstance(node, py_ast.Call) and _launch_target_name(node.func) == kernel_name:
+                return node
+    return None
+
+
+def _launch_target_name(node: py_ast.AST) -> str | None:
+    if isinstance(node, py_ast.Subscript):
+        return _launch_target_name(node.value)
+    if isinstance(node, py_ast.Name):
+        return node.id
+    return None
+
+
+def _entrypoint_dependencies_before_launch(
+    statements: list[py_ast.stmt],
+    launch: py_ast.Call,
+) -> dict[str, set[str]]:
+    env: dict[str, set[str]] = {}
+    for stmt in statements:
+        if any(node is launch for node in py_ast.walk(stmt)):
+            break
+        if not isinstance(stmt, (py_ast.Assign, py_ast.AnnAssign)):
+            continue
+        value = stmt.value
+        if value is None:
+            continue
+        deps = _expr_dependencies(value, env)
+        targets = stmt.targets if isinstance(stmt, py_ast.Assign) else [stmt.target]
+        for target in targets:
+            for name in _target_names(target):
+                env[name] = set(deps) or {name}
+    return env
+
+
+def _expr_dependencies(expr: py_ast.AST, env: dict[str, set[str]]) -> set[str]:
+    deps: set[str] = set()
+    for name in _used_names(expr):
+        deps.update(env.get(name, {name}))
+    return deps
+
+
+def _positional_arg_names(function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> list[str]:
+    return [arg.arg for arg in (*function.args.posonlyargs, *function.args.args)]
+
+
+def _pointer_root_name(expr: py_ast.expr) -> str | None:
+    if isinstance(expr, py_ast.Name):
+        return expr.id
+    if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.Add):
+        return _pointer_root_name(expr.left)
+    return None
+
+
+def _pointer_offset(expr: py_ast.expr) -> py_ast.expr | None:
+    if not isinstance(expr, py_ast.BinOp) or not isinstance(expr.op, py_ast.Add):
+        return None
+    if isinstance(expr.left, py_ast.Name):
+        return copy.deepcopy(expr.right)
+    left_offset = _pointer_offset(expr.left)
+    if left_offset is not None:
+        return py_ast.BinOp(left=left_offset, op=py_ast.Add(), right=copy.deepcopy(expr.right))
+    return None
+
+
+def _is_tl_range_call(node: py_ast.AST) -> bool:
+    return isinstance(node, py_ast.Call) and _call_name(node.func) in {"tl.range", "range"}
 
 
 def _collect_argument_values_from_statements(
@@ -485,6 +925,9 @@ def _replaceable_call_children(call: py_ast.Call) -> Iterable[py_ast.expr]:
     if call_name == "tl.load":
         yield from _call_positional_args(call, 0)
         yield from _call_keyword_values(call, {"mask", "other"})
+        return
+    if call_name == "tl.dot":
+        yield from _call_positional_args(call, 0, 1)
         return
     if isinstance(call.func, py_ast.Attribute):
         receiver = call.func.value

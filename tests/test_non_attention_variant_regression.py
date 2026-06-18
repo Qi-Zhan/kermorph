@@ -12,6 +12,8 @@ from kernmorph.pipeline import KernMorph
 NON_ATTENTION_SYNTHESIS_VARIANTS = (
     "embedding_position_pool",
     "matmul_bias_gelu",
+    "moe_grouped_gemm_gate",
+    "quant_gemm_per_channel",
     "rmsnorm_residual_affine",
     "softmax_masked_log",
     "stencil_boundary_relu",

@@ -45,7 +45,7 @@ from kernmorph.source_ir import (
 )
 from kernmorph.source_bindings import SourceBindingContext, build_source_binding_context
 from kernmorph.source_runtime import SourceRuntimeCaptureResult
-from kernmorph.source_values import SourceValueGraph, build_source_value_graph
+from kernmorph.source_values import SourceValueEdge, SourceValueGraph, build_source_value_graph
 from kernmorph.triton import interpret_callable
 from kernmorph.triton.values import ValueSnapshot
 
@@ -439,6 +439,22 @@ def _collect_splice_groups(
             continue
         if lowering.loop_body is None and lowering.loop_program is not None:
             loop_program_failures: list[str] = []
+            try:
+                pointwise_groups = tuple(
+                    _pointwise_source_kernel_loop_program_groups(
+                        inputs,
+                        source_values,
+                        lowering,
+                        lowering_index,
+                    )
+                )
+            except UnsupportedSynthesisError as exc:
+                loop_program_failures.append(str(exc))
+                pointwise_groups = ()
+            if pointwise_groups:
+                groups.extend(pointwise_groups)
+                emitted_target_outputs.add(lowering.region.target_output)
+                continue
             try:
                 splices = tuple(_enumerate_source_kernel_loop_program_splices(inputs, lowering))
             except UnsupportedSynthesisError as exc:
@@ -1334,6 +1350,213 @@ def _compile_wrapper_helper_splice(
     )
 
 
+def _pointwise_source_kernel_loop_program_groups(
+    inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
+    lowering: DeltaLowering,
+    lowering_index: int,
+) -> Iterable[_LoweringSpliceGroup]:
+    if lowering.region.kind != "output" or lowering.loop_program is None:
+        return
+    if lowering.loop_program.reduction_stages:
+        return
+    pointwise = lowering.loop_program.pointwise_stages
+    if len(pointwise) != 2:
+        return
+
+    pre_stage, final_stage = pointwise
+    if len(pre_stage.var_ranges) != 2 or len(final_stage.var_ranges) != 2:
+        raise UnsupportedSynthesisError("source value-flow pointwise synthesis requires two rank-2 stages")
+
+    pre_computation = compile_loop_body_delta(pre_stage)
+    final_computation = compile_loop_body_delta(final_stage)
+    pre_helper_name = f"{_fresh_helper_name(inputs.source_program, lowering_index)}_pre"
+    post_helper_name = f"{_fresh_helper_name(inputs.source_program, lowering_index)}_post"
+    pre_helper = _compile_delta_helper_function(pre_helper_name, pre_computation)
+    post_helper = _compile_delta_helper_function(post_helper_name, final_computation)
+
+    splice_index = 0
+    emitted = False
+    for flow in source_values.kernel_loop_value_flows():
+        if flow.output_edge.placement != "before_consumer":
+            continue
+
+        for input_edge in flow.input_edges:
+            if input_edge.placement != "replace_expr":
+                continue
+            pre_splice = _build_source_value_edge_splice(
+                inputs,
+                lowering,
+                pre_computation,
+                pre_stage,
+                pre_helper_name,
+                input_edge,
+                stage_role="source_input",
+            )
+            emitted = True
+            yield _LoweringSpliceGroup(
+                group_key=(lowering_index, splice_index),
+                lowering_index=lowering_index,
+                lowering=lowering,
+                computation=pre_computation,
+                helper_functions=(pre_helper,),
+                splices=(pre_splice,),
+            )
+            splice_index += 1
+
+        post_splice = _build_source_value_edge_splice(
+            inputs,
+            lowering,
+            final_computation,
+            final_stage,
+            post_helper_name,
+            flow.output_edge,
+            stage_role="source_output",
+        )
+        emitted = True
+        yield _LoweringSpliceGroup(
+            group_key=(lowering_index, splice_index),
+            lowering_index=lowering_index,
+            lowering=lowering,
+            computation=final_computation,
+            helper_functions=(post_helper,),
+            splices=(post_splice,),
+        )
+        splice_index += 1
+
+    if not emitted:
+        raise UnsupportedSynthesisError("source value-flow pointwise synthesis found no source edges")
+
+
+def _build_source_value_edge_splice(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    computation: DeltaComputation,
+    stage: InductorLoopBody,
+    helper_name: str,
+    edge: SourceValueEdge,
+    stage_role: str,
+) -> DeltaSplice:
+    helper_args = [ast.Name(id=placeholder, ctx=ast.Load()) for placeholder in _helper_parameter_names(computation)]
+    bindings, kernel_arguments = _source_value_edge_stage_bindings(
+        inputs,
+        lowering,
+        computation,
+        stage,
+        edge,
+    )
+    output_name = None
+    if edge.placement == "before_consumer":
+        bindings = {
+            "__slot_output": ast.Name(id=edge.slot.value_name, ctx=ast.Store()),
+            **bindings,
+        }
+        output_name = edge.slot.value_name
+    slot = _source_value_edge_slot(edge, kernel_arguments)
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Call(func=ast.Name(id=helper_name, ctx=ast.Load()), args=helper_args, keywords=[]),
+    )
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=slot,
+            input_holes=tuple(_source_holes_for_bindings(slot, computation)),
+            placement=edge.placement,
+        ),
+        fragment=DeltaFragment(statements=(statement,), output_name=output_name),
+        bindings=bindings,
+        metadata={
+            "kind": "compiled_delta_source_value_edge",
+            "stage_role": stage_role,
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "helper": helper_name,
+        },
+    )
+
+
+def _source_value_edge_slot(
+    edge: SourceValueEdge,
+    kernel_arguments: tuple[KernelArgument, ...],
+) -> SourceValueSlot:
+    return SourceValueSlot(
+        producer_node_id=edge.slot.producer_node_id,
+        consumer_node_id=edge.slot.consumer_node_id,
+        slot_node_id=edge.slot.slot_node_id,
+        value_name=edge.slot.value_name,
+        value_expr=copy.deepcopy(edge.slot.value_expr),
+        kernel_arguments=_merge_kernel_arguments((*edge.slot.kernel_arguments, *kernel_arguments)),
+    )
+
+
+def _source_value_edge_stage_bindings(
+    inputs: SynthesisInputs,
+    lowering: DeltaLowering,
+    computation: DeltaComputation,
+    stage: InductorLoopBody,
+    edge: SourceValueEdge,
+) -> tuple[dict[str, ast.expr], tuple[KernelArgument, ...]]:
+    bindings: dict[str, ast.expr] = {}
+    kernel_arguments: list[KernelArgument] = []
+    input_buffers = stage.input_buffers
+    origins = _input_buffer_origins_for_buffers(lowering, input_buffers, prefer_placeholder_origins=True)
+    axis_exprs = edge.axis_exprs
+    symbols = sorted(stage.var_ranges, key=_symbol_sort_key)
+    if len(axis_exprs) < len(symbols):
+        raise UnsupportedSynthesisError(
+            f"source value edge has {len(axis_exprs)} source axes for {len(symbols)} stage axes"
+        )
+    index_bindings = {
+        _index_placeholder(symbol): copy.deepcopy(expr)
+        for symbol, expr in zip(symbols, axis_exprs, strict=False)
+    }
+    source_values_by_external_arg = dict(edge.source_values_by_external_arg)
+    for buffer in sorted(_collect_load_buffers(computation.value)):
+        placeholder = _load_placeholder(buffer)
+        origin = origins.get(buffer)
+        if origin is None:
+            if edge.placement == "before_consumer":
+                bindings[placeholder] = _slot_value_expr(edge.slot)
+                continue
+            raise UnsupportedSynthesisError(f"source value edge cannot bind internal buffer {buffer!r}")
+        if origin == lowering.region.target_anchor:
+            source_expr = source_values_by_external_arg.get(
+                _external_tensor_arg_name(inputs, origin) or ""
+            )
+            bindings[placeholder] = copy.deepcopy(source_expr) if source_expr is not None else _slot_value_expr(edge.slot)
+            continue
+        external_arg = _external_tensor_arg_name(inputs, origin)
+        if external_arg is None:
+            continue
+        source_expr = source_values_by_external_arg.get(external_arg)
+        if source_expr is not None:
+            bindings[placeholder] = copy.deepcopy(source_expr)
+        else:
+            arg_name, kernel_argument = _kernel_arg_for_source_value_edge_external_tensor(inputs, edge, external_arg)
+            if kernel_argument is not None:
+                kernel_arguments.append(kernel_argument)
+            bindings[placeholder] = _external_tensor_load_expr(computation.value, buffer, arg_name, index_bindings)
+    if not bindings:
+        raise UnsupportedSynthesisError("source value edge could not bind any stage inputs")
+    return bindings, tuple(kernel_arguments)
+
+
+def _kernel_arg_for_source_value_edge_external_tensor(
+    inputs: SynthesisInputs,
+    edge: SourceValueEdge,
+    external_arg: str,
+) -> tuple[str, KernelArgument | None]:
+    existing = dict(edge.kernel_param_by_external_arg).get(external_arg)
+    if existing is not None:
+        return existing, None
+    existing_names = set(_kernel_parameter_names(inputs, edge.kernel_name))
+    existing_names.update(_kernel_local_names(inputs, edge.kernel_name))
+    arg_name = _unique_kernel_arg_name(external_arg, existing_names)
+    return arg_name, KernelArgument(
+        kernel_name=edge.kernel_name,
+        arg_name=arg_name,
+        source_expr=ast.Name(id=external_arg, ctx=ast.Load()),
+    )
 @dataclass(frozen=True)
 class _ReductionKernelSpec:
     wrapper_name: str
@@ -2940,22 +3163,39 @@ def _load_bindings_for_slot(
         }
 
     bindings: dict[str, ast.expr] = {}
-    for buffer in load_buffers:
+    visiting: set[str] = set()
+
+    def bind_buffer(buffer: str) -> None:
+        placeholder = _load_placeholder(buffer)
+        if placeholder in bindings:
+            return
+        if buffer in visiting:
+            raise UnsupportedSynthesisError(f"cyclic delta load dependency through buffer {buffer!r}")
+        visiting.add(buffer)
         origin = buffer_origins.get(buffer)
         if origin is None:
             raise UnsupportedSynthesisError(f"no delta input origin for load buffer {buffer!r}")
         if origin == lowering.region.target_anchor:
-            bindings[_load_placeholder(buffer)] = _slot_value_expr(slot)
-            continue
+            bindings[placeholder] = _slot_value_expr(slot)
+            visiting.remove(buffer)
+            return
         arg_name = _external_tensor_arg_name(inputs, origin)
         if arg_name is None:
             raise UnsupportedSynthesisError(f"cannot bind external delta input {origin!r}")
-        bindings[_load_placeholder(buffer)] = _external_tensor_load_expr(
+        for index in _load_index_exprs_for_buffer(computation.value, buffer):
+            for dependency in sorted(_collect_load_buffers(index)):
+                if dependency != buffer:
+                    bind_buffer(dependency)
+        bindings[placeholder] = _external_tensor_load_expr(
             computation.value,
             buffer,
             arg_name,
-            index_bindings,
+            {**index_bindings, **bindings},
         )
+        visiting.remove(buffer)
+
+    for buffer in load_buffers:
+        bind_buffer(buffer)
     if len(bindings) != len(load_buffers):
         raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
     return bindings
@@ -2964,12 +3204,62 @@ def _load_bindings_for_slot(
 def _input_buffer_origins(lowering: DeltaLowering) -> dict[str, str]:
     if lowering.loop_body is None:
         return {}
+    return _input_buffer_origins_for_buffers(lowering, lowering.loop_body.input_buffers)
+
+
+def _input_buffer_origins_for_buffers(
+    lowering: DeltaLowering,
+    input_buffers: tuple[InductorInputBuffer, ...],
+    prefer_placeholder_origins: bool = False,
+) -> dict[str, str]:
     origins: dict[str, str] = {}
-    for input_buffer in lowering.loop_body.input_buffers:
-        if input_buffer.graph_arg_index >= len(lowering.subgraph.placeholders):
+    for input_buffer in input_buffers:
+        placeholder_index = _input_buffer_placeholder_index(lowering, input_buffer)
+        if placeholder_index is None:
             continue
-        origins[input_buffer.buffer_name] = lowering.subgraph.placeholders[input_buffer.graph_arg_index]
+        origin = None
+        if prefer_placeholder_origins and placeholder_index < len(lowering.subgraph.placeholder_origins):
+            origin = lowering.subgraph.placeholder_origins[placeholder_index]
+        origins[input_buffer.buffer_name] = origin or lowering.subgraph.placeholders[placeholder_index]
     return origins
+
+
+def _input_buffer_placeholder_index(
+    lowering: DeltaLowering,
+    input_buffer: InductorInputBuffer,
+) -> int | None:
+    if input_buffer.graph_arg_index < len(lowering.placeholder_inputs):
+        tensor = lowering.placeholder_inputs[input_buffer.graph_arg_index]
+        if _input_buffer_matches_tensor(input_buffer, tensor):
+            return input_buffer.graph_arg_index
+        if not input_buffer.shape and input_buffer.dtype is None:
+            return input_buffer.graph_arg_index
+
+    if (
+        input_buffer.graph_arg_index < len(lowering.subgraph.placeholders)
+        and not input_buffer.shape
+        and input_buffer.dtype is None
+    ):
+        return input_buffer.graph_arg_index
+
+    if not input_buffer.shape and input_buffer.dtype is None:
+        return None
+    candidates = [
+        index
+        for index, tensor in enumerate(lowering.placeholder_inputs)
+        if _input_buffer_matches_tensor(input_buffer, tensor)
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _input_buffer_matches_tensor(input_buffer: InductorInputBuffer, tensor: torch.Tensor) -> bool:
+    if input_buffer.shape and tuple(input_buffer.shape) != tuple(str(dim) for dim in tensor.shape):
+        return False
+    if input_buffer.dtype is not None and input_buffer.dtype != str(tensor.dtype):
+        return False
+    return True
 
 
 def _external_load_buffers(computation: DeltaComputation, lowering: DeltaLowering) -> set[str]:
@@ -3084,6 +3374,7 @@ def _load_index_exprs_for_buffer(expr: DeltaExpr | object, buffer: str) -> tuple
         if value.op == "load" and len(value.args) == 2:
             if str(value.args[0]) == buffer:
                 indexes.append(value.args[1])
+            visit(value.args[1])
             return
         for arg in value.args:
             visit(arg)
@@ -3187,27 +3478,38 @@ def _index_binding_candidates_for_symbols(
     if slot_snapshot is None:
         raise UnsupportedSynthesisError(f"no runtime snapshot for source slot {slot.producer_node_id!r}")
 
-    if len(slot_snapshot.shape) < len(index_symbols):
+    if len(slot_snapshot.shape) > len(index_symbols):
         raise UnsupportedSynthesisError(
-            f"source slot rank {len(slot_snapshot.shape)} cannot bind {len(index_symbols)} delta indexes"
+            f"source slot rank {len(slot_snapshot.shape)} exceeds {len(index_symbols)} delta indexes"
         )
 
-    candidate_lists = [
-        [
-            candidate.expr
-            for candidate in source_bindings.index_candidates_for_slot_axis(
-                slot_snapshot,
-                axis,
-                scope_node_id=scope_node_id,
-            )
-        ]
-        for axis in range(len(index_symbols))
+    scope_id = scope_node_id or slot.producer_node_id
+    prefix_symbol_count = len(index_symbols) - len(slot_snapshot.shape)
+    scalar_candidates = [
+        candidate.expr for candidate in source_bindings.scalar_index_candidates(scope_id)
     ]
+    candidate_lists: list[list[ast.expr]] = []
+    candidate_lists.extend([list(scalar_candidates) for _ in range(prefix_symbol_count)])
+    candidate_lists.extend(
+        [
+            [
+                candidate.expr
+                for candidate in source_bindings.index_candidates_for_slot_axis(
+                    slot_snapshot,
+                    axis,
+                    scope_node_id=scope_node_id,
+                )
+            ]
+            for axis in range(len(slot_snapshot.shape))
+        ]
+    )
     missing = [symbol for symbol, candidates in zip(index_symbols, candidate_lists, strict=True) if not candidates]
     if missing:
         raise UnsupportedSynthesisError("no source coordinate candidates for delta indexes: " + ", ".join(missing))
 
     for candidate_tuple in product(*candidate_lists):
+        if len({ast.dump(expr, include_attributes=False) for expr in candidate_tuple}) != len(candidate_tuple):
+            continue
         yield {
             _index_placeholder(symbol): expr
             for symbol, expr in zip(index_symbols, candidate_tuple, strict=True)

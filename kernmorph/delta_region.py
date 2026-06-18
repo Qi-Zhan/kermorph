@@ -414,6 +414,8 @@ def _is_transparent_placeholder_origin_op(node: Node) -> bool:
         "aten.detach.default",
         "aten.clone.default",
         "aten.contiguous.default",
+        "aten.view.default",
+        "aten.reshape.default",
     }
 
 

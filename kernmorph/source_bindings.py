@@ -98,6 +98,37 @@ class SourceBindingContext:
 
         return tuple(candidates)
 
+    def scalar_index_candidates(
+        self,
+        scope_node_id: SourceNodeId,
+    ) -> tuple[SourceIndexCandidate, ...]:
+        """Return in-scope scalar expressions that structurally denote outer indexes."""
+        source_info = self.source_program.source_map.get(scope_node_id)
+        if source_info is None:
+            return ()
+        in_scope = set(_in_scope_names(self.source_program, scope_node_id))
+        if not in_scope:
+            return ()
+
+        candidates: list[SourceIndexCandidate] = []
+        seen: set[str] = set()
+
+        def add(name: str) -> None:
+            if name not in in_scope:
+                return
+            expr = py_ast.Name(id=name, ctx=py_ast.Load())
+            key = py_ast.dump(expr, include_attributes=False)
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append(SourceIndexCandidate(expr=expr))
+
+        for name in _assignment_program_id_names(self.source_program, source_info.function_name):
+            add(name)
+        for loop in _enclosing_tl_range_loops(self.source_program, scope_node_id):
+            add(loop.target_name)
+        return tuple(candidates)
+
 
 def build_source_binding_context(source_program: SourceProgram, capture: ValueCapture) -> SourceBindingContext:
     return SourceBindingContext(source_program, capture)
@@ -146,6 +177,33 @@ def _assignment_arange_extents(source_program: SourceProgram) -> dict[str, tuple
                 stored = extents.setdefault(name, [])
                 stored.extend(symbol for symbol in extent_symbols if symbol not in stored)
     return {name: tuple(symbols) for name, symbols in extents.items()}
+
+
+def _assignment_program_id_names(source_program: SourceProgram, function_name: str) -> tuple[str, ...]:
+    function = source_program.functions.get(function_name)
+    if function is None:
+        return ()
+    names: list[str] = []
+    seen: set[str] = set()
+    for stmt in py_ast.walk(function.node):
+        if not isinstance(stmt, (py_ast.Assign, py_ast.AnnAssign)):
+            continue
+        value = stmt.value if isinstance(stmt, py_ast.AnnAssign) else stmt.value
+        if value is None or not _contains_tl_program_id(value):
+            continue
+        for name in _assigned_names(stmt):
+            if name in seen:
+                continue
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
+def _contains_tl_program_id(expr: py_ast.AST) -> bool:
+    return any(
+        isinstance(node, py_ast.Call) and _call_name(node.func) == "tl.program_id"
+        for node in py_ast.walk(expr)
+    )
 
 
 def _tl_arange_stop_symbols(expr: py_ast.AST) -> list[str]:
