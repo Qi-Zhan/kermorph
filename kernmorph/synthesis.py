@@ -1168,7 +1168,10 @@ def _enumerate_delta_splice_options(
         return
     failures: list[str] = []
     yielded = False
-    for slot in _source_slot_candidates(inputs, source_values, computation, lowering):
+    slots = tuple(_source_slot_candidates(inputs, source_values, computation, lowering))
+    if not slots:
+        raise UnsupportedSynthesisError("no source slots are compatible with compiled delta inputs")
+    for slot in slots:
         try:
             for index_bindings in _index_binding_candidates(
                 inputs,
@@ -3652,7 +3655,7 @@ def _source_slot_priority(source_program: SourceProgram, slot: SourceValueSlot) 
     return (
         0 if is_assignment else 1,
         0 if is_after_producer else 1,
-        -line,
+        line,
         slot.value_name,
     )
 
@@ -3679,7 +3682,11 @@ def _source_slot_is_compatible(
     snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
     if snapshot is None:
         return True
-    return _slot_rank_is_compatible(snapshot, computation, lowering)
+    return _slot_rank_is_compatible(snapshot, computation, lowering) and _slot_shape_is_compatible(
+        snapshot,
+        computation,
+        lowering,
+    )
 
 
 def _load_bindings_for_slot(
@@ -3818,6 +3825,44 @@ def _input_buffer_shape(lowering: DeltaLowering, buffer_name: str) -> tuple[int,
     else:
         input_buffers = ()
     return _input_buffer_shape_from_buffers(lowering, input_buffers, buffer_name)
+
+
+def _input_buffer_dtype(lowering: DeltaLowering, buffer_name: str) -> str | None:
+    if lowering.loop_body is not None:
+        input_buffers = lowering.loop_body.input_buffers
+    elif lowering.loop_program is not None:
+        input_buffers = tuple(
+            input_buffer
+            for stage in lowering.loop_program.stages
+            for input_buffer in stage.input_buffers
+        )
+    else:
+        input_buffers = ()
+    for input_buffer in input_buffers:
+        if input_buffer.buffer_name == buffer_name:
+            return input_buffer.dtype
+    return None
+
+
+def _dtype_is_compatible(source_dtype: str, buffer_dtype: str) -> bool:
+    return _normalized_dtype(source_dtype) == _normalized_dtype(buffer_dtype)
+
+
+def _normalized_dtype(dtype: str) -> str:
+    value = dtype.lower()
+    value = value.removeprefix("torch.")
+    mapping = {
+        "float16": "fp16",
+        "tl.float16": "fp16",
+        "fp16": "fp16",
+        "bfloat16": "bf16",
+        "tl.bfloat16": "bf16",
+        "bf16": "bf16",
+        "float32": "fp32",
+        "tl.float32": "fp32",
+        "fp32": "fp32",
+    }
+    return mapping.get(value, value)
 
 
 def _input_buffer_shape_from_buffers(
@@ -4137,6 +4182,42 @@ def _slot_rank_is_compatible(
     if not index_symbols:
         return True
     return len(snapshot.shape) == len(index_symbols)
+
+
+def _slot_shape_is_compatible(
+    snapshot: ValueSnapshot,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+) -> bool:
+    load_buffers = sorted(_collect_load_buffers(computation.value))
+    if not load_buffers:
+        return True
+
+    origins = _input_buffer_origins(lowering)
+    anchor_buffers = [
+        buffer
+        for buffer in load_buffers
+        if not origins or origins.get(buffer) == lowering.region.target_anchor
+    ]
+    if not anchor_buffers:
+        return True
+
+    for buffer in anchor_buffers:
+        try:
+            buffer_shape = _input_buffer_shape(lowering, buffer)
+        except UnsupportedSynthesisError:
+            continue
+        buffer_dtype = _input_buffer_dtype(lowering, buffer)
+        if buffer_dtype is not None and not _dtype_is_compatible(snapshot.dtype, buffer_dtype):
+            return False
+        if not snapshot.shape or not buffer_shape:
+            continue
+        if len(snapshot.shape) > len(buffer_shape):
+            return False
+        suffix_shape = tuple(buffer_shape[-len(snapshot.shape) :])
+        if any(tile_dim > full_dim for tile_dim, full_dim in zip(snapshot.shape, suffix_shape, strict=True)):
+            return False
+    return True
 
 
 def _index_bindings_for_source(
