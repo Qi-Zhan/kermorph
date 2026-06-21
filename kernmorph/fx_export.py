@@ -35,7 +35,7 @@ def export_task_graphs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 16,
+    seq_len: int = 128,
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> TaskFxGraphs:
@@ -69,7 +69,7 @@ def diff_task_fx_graphs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 16,
+    seq_len: int = 128,
     model: dict[str, Any] | None = None,
     example_inputs: tuple[Any, ...] | None = None,
 ) -> OverlayGraph:
@@ -91,7 +91,7 @@ def make_example_inputs(
     device: str = "cpu",
     dtype: str = "fp32",
     seed: int = 17,
-    seq_len: int = 16,
+    seq_len: int = 128,
     model: dict[str, Any] | None = None,
 ) -> tuple[Any, ...]:
     """Build example inputs without reading spec.py or other evaluation files."""

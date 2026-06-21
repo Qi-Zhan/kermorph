@@ -1,7 +1,10 @@
+import ast
+
 import pytest
 
 from kernmorph.delta_semantics import UnsupportedDeltaSemanticsError, compile_loop_body_delta
 from kernmorph.inductor_bridge import InductorExpr, InductorLoopBody
+from kernmorph.scalars import ScalarBinding, ScalarEnvironment
 
 
 def test_compile_loop_body_delta_preserves_generic_expression_tree():
@@ -43,6 +46,112 @@ def test_compile_loop_body_delta_accepts_inductor_bitwise_boolean_ops():
     assert delta.value.op == "where"
     assert delta.value.args[0].op == "bitwise_or"
     assert delta.value.args[0].args[0].op == "bitwise_and"
+
+
+def test_compile_loop_body_delta_reifies_known_scalar_constants():
+    env = ScalarEnvironment(
+        (
+            ScalarBinding(
+                name="__km_scalar_params_mask_prefix_length",
+                value=4,
+                source_expr=ast.parse("params['mask']['prefix_length']", mode="eval").body,
+                source="params.mask.prefix_length",
+            ),
+        )
+    )
+    loop_body = InductorLoopBody(
+        var_ranges={"p0": "8"},
+        index_defs={"index0": "p0"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("p0",)),
+        store_value=InductorExpr(
+            "lt",
+            (
+                InductorExpr("index", ("p0",)),
+                InductorExpr("constant", (4,)),
+            ),
+        ),
+    )
+
+    delta = compile_loop_body_delta(loop_body, env)
+
+    assert delta.value.op == "lt"
+    assert delta.value.args[1].op == "scalar"
+    assert delta.value.args[1].args == ("__km_scalar_params_mask_prefix_length",)
+
+
+def test_compile_loop_body_delta_prefers_task_parameter_over_equal_shape_constant():
+    env = ScalarEnvironment(
+        (
+            ScalarBinding(
+                name="__km_scalar_seq_len",
+                value=128,
+                source_expr=ast.parse("int(q.shape[2])", mode="eval").body,
+                source="shape.seq_len",
+            ),
+            ScalarBinding(
+                name="__km_scalar_params_seq_len",
+                value=128,
+                source_expr=ast.parse("params['seq_len']", mode="eval").body,
+                source="params.seq_len",
+            ),
+            ScalarBinding(
+                name="__km_scalar_params_mask_block_size",
+                value=128,
+                source_expr=ast.parse("params['mask']['block_size']", mode="eval").body,
+                source="params.mask.block_size",
+            ),
+        )
+    )
+    loop_body = InductorLoopBody(
+        var_ranges={"p0": "8"},
+        index_defs={"index0": "p0"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("p0",)),
+        store_value=InductorExpr("constant", (128,)),
+    )
+
+    delta = compile_loop_body_delta(loop_body, env)
+
+    assert delta.value.op == "scalar"
+    assert delta.value.args == ("__km_scalar_params_mask_block_size",)
+
+
+def test_compile_loop_body_delta_uses_named_shape_when_only_bookkeeping_params_match():
+    env = ScalarEnvironment(
+        (
+            ScalarBinding(
+                name="__km_scalar_seq_len",
+                value=128,
+                source_expr=ast.parse("int(q.shape[2])", mode="eval").body,
+                source="shape.seq_len",
+            ),
+            ScalarBinding(
+                name="__km_scalar_q_dim_2",
+                value=128,
+                source_expr=ast.parse("int(q.shape[2])", mode="eval").body,
+                source="shape.q.2",
+            ),
+            ScalarBinding(
+                name="__km_scalar_params_seq_len",
+                value=128,
+                source_expr=ast.parse("params['seq_len']", mode="eval").body,
+                source="params.seq_len",
+            ),
+        )
+    )
+    loop_body = InductorLoopBody(
+        var_ranges={"p0": "8"},
+        index_defs={"index0": "p0"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("p0",)),
+        store_value=InductorExpr("constant", (128,)),
+    )
+
+    delta = compile_loop_body_delta(loop_body, env)
+
+    assert delta.value.op == "scalar"
+    assert delta.value.args == ("__km_scalar_seq_len",)
 
 
 def test_compile_loop_body_delta_parses_composite_index_expressions():

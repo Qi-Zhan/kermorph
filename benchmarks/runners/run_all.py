@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from benchmarks.lib.config import list_tasks, load_models, load_shape_config, resolve_items
+from benchmarks.lib.config import list_tasks, load_models, load_shape_config, load_task_spec, resolve_items
 
 
 def _default_candidate(task: str, candidate_root: Path) -> tuple[str, Path]:
@@ -107,6 +107,10 @@ def _resolve_seq_lens(items: list[str] | None) -> list[int]:
     return [int(item) for item in items]
 
 
+def _task_reports_speedup(task: str) -> bool:
+    return bool(load_task_spec(task).get("benchmark", {}).get("speedup", True))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sweep paper-style task/model/shape configurations.")
     parser.add_argument("--mode", choices=["correctness", "benchmark"], default="correctness")
@@ -155,6 +159,23 @@ def main() -> int:
     return_code = 0
 
     for task in task_names:
+        if args.mode == "benchmark" and not _task_reports_speedup(task):
+            for model in model_names:
+                for seq_len in seq_lens:
+                    record = {
+                        "status": "skipped",
+                        "mode": args.mode,
+                        "task": task,
+                        "model": model,
+                        "seq_len": seq_len,
+                        "dtype": args.dtype,
+                        "device": args.device,
+                        "reason": "task does not report speedup",
+                    }
+                    records.append(record)
+                    _write_record(record, args.output)
+            continue
+
         candidate = args.candidate
         candidate_path = None
         if candidate is None:

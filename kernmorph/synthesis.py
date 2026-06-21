@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import linecache
 import sys
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import product
@@ -16,6 +17,8 @@ from typing import Protocol
 
 import torch
 
+from benchmarks.lib.config import load_model_config, load_task_spec
+from benchmarks.lib.tasks import load_inputs, load_metrics, load_reference
 from kernmorph.artifacts import ArtifactAdapter
 from kernmorph.delta_region import DeltaLowering
 from kernmorph.delta_semantics import (
@@ -26,6 +29,7 @@ from kernmorph.delta_semantics import (
 )
 from kernmorph.correspondence import ExecutionCorrespondence
 from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody, InductorProgram
+from kernmorph.scalars import ScalarEnvironment
 from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
@@ -66,6 +70,7 @@ class SynthesisInputs:
     # Numeric evidence linking source-reference FX nodes to source.py Triton vars.
     correspondence: ExecutionCorrespondence
     delta_lowerings: tuple[DeltaLowering, ...]
+    scalar_env: ScalarEnvironment = ScalarEnvironment()
     artifact_adapters: tuple[ArtifactAdapter, ...] = ()
 
     def summary(self) -> dict:
@@ -73,6 +78,7 @@ class SynthesisInputs:
             "source": summarize_source(self.source_program),
             "source_triton_value_capture": self.source_runtime.summary(),
             "execution_correspondence": self.correspondence.summary(),
+            "scalar_environment": self.scalar_env.summary(),
             "delta_lowerings": [lowering.summary() for lowering in self.delta_lowerings],
             "artifact_adapters": [type(adapter).__name__ for adapter in self.artifact_adapters],
         }
@@ -157,6 +163,8 @@ _MAX_SPLICES_PER_LOWERING = 64
 _COMPOSE_MAX_SPLICES = 6
 _COMPOSE_MAX_PATCHES = 128
 _COMPOSE_BEAM_SIZE = 256
+_MULTI_USE_FLOW_MAX_REWRITES = 4
+_MIN_ARTIFACT_VERIFY_FREE_BYTES = 12 * 1024 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -175,19 +183,32 @@ class _OutputTailSite:
 
 
 @dataclass(frozen=True)
+class _SpliceOption:
+    splices: tuple[DeltaSplice, ...]
+
+
+@dataclass(frozen=True)
 class _LoweringSpliceGroup:
     group_key: tuple[int, int]
     lowering_index: int
     lowering: DeltaLowering
     computation: DeltaComputation | None
     helper_functions: tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]
-    splices: tuple[DeltaSplice, ...]
+    options: tuple[_SpliceOption, ...]
 
 
 @dataclass(frozen=True)
-class _SelectedSplice:
+class _SelectedOption:
     group: _LoweringSpliceGroup
-    splice: DeltaSplice
+    option: _SpliceOption
+
+
+@dataclass(frozen=True)
+class _ConstantReplacementTarget:
+    value: int
+    expr: ast.expr
+    label: str
+    scalar_symbol: str | None = None
 
 
 class CandidateGenerator(Protocol):
@@ -201,6 +222,16 @@ class SourcePatchCandidateGenerator:
     """Default synthesis strategy: turn collected evidence into value-flow splices."""
 
     def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
+        if not inputs.delta_lowerings:
+            patch = SynthesisPatch(splices=(), metadata={"strategy": "no_delta"})
+            yield ProgramCandidate(
+                name="no_delta_source",
+                source=render_candidate_source(inputs.source_program, patch, function_name=function_name),
+                artifact_source=_render_artifact_source(inputs, patch, function_name=function_name),
+                metadata={"strategy": "no_delta", "patch": patch.summary()},
+            )
+            return
+
         for index, patch in enumerate(enumerate_synthesis_patches(inputs, function_name=function_name)):
             candidate_source = render_candidate_source(inputs.source_program, patch, function_name=function_name)
             artifact_source = _render_artifact_source(inputs, patch, function_name=function_name)
@@ -238,7 +269,11 @@ class CandidateVerifier:
             result = VerificationCaseResult(status="error", label=label, reason=str(exc))
 
         cases = (result,)
+        if result.passed and candidate.artifact_source is not None:
+            cases = (*cases, *self._verify_artifact_cases(candidate, inputs, function_name))
         passed = result.passed
+        if passed and len(cases) > 1:
+            passed = all(case.passed for case in cases)
         return CandidateVerification(status="passed" if passed else "failed", cases=tuple(cases))
 
     def _verify_case(self, candidate_fn, reference_fn, metrics, inputs: SynthesisInputs, label: str):
@@ -268,6 +303,62 @@ class CandidateVerifier:
         label = _torch_dtype_label(dtype) if dtype in {torch.float16, torch.bfloat16, torch.float32} else _example_dtype_label(task_inputs)
         self._source_dtype_cache[task_dir] = label
         return label
+
+    def _verify_artifact_cases(
+        self,
+        candidate: ProgramCandidate,
+        inputs: SynthesisInputs,
+        function_name: str,
+    ) -> tuple[VerificationCaseResult, ...]:
+        if not torch.cuda.is_available():
+            return ()
+        if not _cuda_has_artifact_verification_memory():
+            return ()
+        task_name = inputs.task_dir.name
+        try:
+            task_spec = load_task_spec(task_name)
+            reference_fn = load_reference(task_name)
+            metrics = load_metrics(task_name)
+            make_inputs = load_inputs(task_name)
+        except KeyError:
+            return ()
+        seq_lens = _artifact_verification_seq_lens(task_name)
+        if not seq_lens:
+            return ()
+        cases: list[VerificationCaseResult] = []
+        with tempfile.TemporaryDirectory(prefix="kernmorph-artifact-verify-") as directory:
+            candidate_path = Path(directory) / "candidate.py"
+            candidate_path.write_text(candidate.artifact_source or candidate.source, encoding="utf-8")
+            try:
+                candidate_fn = _load_callable_from_file(candidate_path, function_name)
+            except Exception as exc:  # noqa: BLE001 - verification setup errors are search results.
+                return (VerificationCaseResult(status="error", label="artifact:load", reason=str(exc)),)
+            model_config = load_model_config("llama2_7b")
+            for seq_len in seq_lens:
+                label = f"artifact:seq_len={seq_len}"
+                try:
+                    task_inputs = make_inputs(task_spec, model_config, seq_len, "fp16", "cuda", 17)
+                    reference_inputs = _clone_task_inputs(task_inputs)
+                    candidate_inputs = _clone_task_inputs(task_inputs)
+                    with torch.no_grad():
+                        expected = reference_fn(*reference_inputs)
+                        actual = candidate_fn(*candidate_inputs)
+                    actual_for_compare, expected_for_compare = _align_outputs_for_compare(actual, expected, "fp16")
+                    comparison = metrics.compare(actual_for_compare, expected_for_compare, "fp16")
+                    status = "passed" if bool(comparison.get("passed")) else "failed"
+                    cases.append(VerificationCaseResult(label=label, status=status, comparison=comparison))
+                except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
+                    torch.cuda.empty_cache()
+                    cases.append(VerificationCaseResult(label=label, status="error", reason=str(exc)))
+        return tuple(cases)
+
+
+def _cuda_has_artifact_verification_memory() -> bool:
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info()
+    except Exception:  # noqa: BLE001 - memory probing is only a verifier gate.
+        return True
+    return free_bytes >= _MIN_ARTIFACT_VERIFY_FREE_BYTES
 
 
 class ProgramSynthesisLoop:
@@ -310,6 +401,34 @@ class ProgramSynthesisLoop:
 
         reason = "candidate generator produced no candidates" if not attempts else "no candidate passed verification"
         return CandidateSynthesis(status="unavailable", reason=reason, attempts=tuple(attempts))
+
+
+def _artifact_verification_seq_lens(task_name: str) -> tuple[int, ...]:
+    attention_tasks = {
+        "causal",
+        "prefix_lm",
+        "causal_blockwise_mask",
+        "share_question_mask",
+        "sliding_window",
+        "global_sliding_window",
+        "softcap",
+        "relative_position",
+        "relu_attention",
+        "sigmoid_attention",
+        "combo",
+    }
+    if task_name not in attention_tasks:
+        return ()
+    non_degenerate = {
+        "prefix_lm",
+        "causal_blockwise_mask",
+        "share_question_mask",
+        "sliding_window",
+        "global_sliding_window",
+    }
+    if task_name in non_degenerate:
+        return (128, 1024)
+    return (128,)
 
 
 @dataclass(frozen=True)
@@ -383,6 +502,7 @@ def enumerate_synthesis_patches(
     del function_name
     source_bindings = build_source_binding_context(inputs.source_program, inputs.source_runtime.capture)
     source_values = build_source_value_graph(inputs.source_program)
+    yielded_signatures: set[str] = set()
     groups, failures = _collect_splice_groups(inputs, source_bindings, source_values)
     if not groups:
         if failures:
@@ -391,13 +511,11 @@ def enumerate_synthesis_patches(
             )
         return
 
-    yielded_signatures: set[str] = set()
-
     for group in groups:
-        if not group.splices:
+        if not group.options:
             continue
         patch = _patch_from_selection(
-            (_SelectedSplice(group, group.splices[0]),),
+            (_SelectedOption(group, group.options[0]),),
             strategy="delta_helper_compiler",
         )
         signature = _patch_signature(patch)
@@ -412,9 +530,9 @@ def enumerate_synthesis_patches(
         yield patch
 
     for group in groups:
-        for splice in group.splices[1:]:
+        for option in group.options[1:]:
             patch = _patch_from_selection(
-                (_SelectedSplice(group, splice),),
+                (_SelectedOption(group, option),),
                 strategy="delta_helper_compiler",
             )
             signature = _patch_signature(patch)
@@ -422,6 +540,119 @@ def enumerate_synthesis_patches(
                 continue
             yielded_signatures.add(signature)
             yield patch
+
+
+def _multi_use_flow_rewrite_slots(
+    base_slot: SourceValueSlot,
+    candidates: tuple[SourceValueSlot, ...],
+) -> tuple[SourceValueSlot, ...]:
+    base_expr = _slot_value_expr(base_slot)
+    base_key = ast.dump(base_expr, include_attributes=False)
+    rewrites: list[SourceValueSlot] = []
+    seen: set[SourceNodeId | None] = set()
+    for slot in candidates:
+        if slot.slot_node_id in seen:
+            continue
+        if slot.producer_node_id != base_slot.producer_node_id:
+            continue
+        if slot.consumer_node_id is None or slot.slot_node_id is None or slot.value_expr is None:
+            continue
+        expr = _slot_value_expr(slot)
+        if not _multi_use_flow_can_rewrite(base_key, expr):
+            continue
+        seen.add(slot.slot_node_id)
+        rewrites.append(slot)
+        if len(rewrites) >= _MULTI_USE_FLOW_MAX_REWRITES:
+            break
+    return tuple(rewrites)
+
+
+def _multi_use_flow_can_rewrite(base_key: str, expr: ast.expr) -> bool:
+    if ast.dump(expr, include_attributes=False) == base_key:
+        return True
+    return isinstance(expr, ast.Name)
+
+
+def _build_multi_use_temp_splice(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+    slot: SourceValueSlot,
+    temp_name: str,
+    bindings: dict[str, ast.expr],
+) -> DeltaSplice:
+    temp_slot = SourceValueSlot(
+        producer_node_id=slot.producer_node_id,
+        consumer_node_id=slot.consumer_node_id,
+        slot_node_id=slot.slot_node_id,
+        value_name=temp_name,
+        value_expr=copy.deepcopy(slot.value_expr),
+        placement="before_consumer",
+        kernel_arguments=slot.kernel_arguments,
+    )
+    return _build_delta_splice(inputs, computation, lowering, helper_name, temp_slot, bindings)
+
+
+def _build_multi_use_rewrite_splice(
+    lowering: DeltaLowering,
+    slot: SourceValueSlot,
+    temp_name: str,
+) -> DeltaSplice:
+    statement = ast.Assign(
+        targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
+        value=ast.Name(id=temp_name, ctx=ast.Load()),
+    )
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=SourceValueSlot(
+                producer_node_id=slot.producer_node_id,
+                consumer_node_id=slot.consumer_node_id,
+                slot_node_id=slot.slot_node_id,
+                value_name=temp_name,
+                value_expr=ast.Name(id=temp_name, ctx=ast.Load()),
+                placement="replace_expr",
+                kernel_arguments=slot.kernel_arguments,
+            ),
+            placement="replace_expr",
+        ),
+        fragment=DeltaFragment(statements=(statement,), output_name=None),
+        bindings={},
+        metadata={
+            "kind": "compiled_delta_multi_use_rewrite",
+            "target_anchor": lowering.region.target_anchor,
+            "target_output": lowering.region.target_output,
+            "uses_helper": False,
+        },
+    )
+
+
+def _fresh_multi_use_temp_name(
+    inputs: SynthesisInputs,
+    function_name: str,
+    lowering_index: int,
+    slot_node_id: SourceNodeId,
+) -> str:
+    taken = _function_local_names(inputs.source_program, function_name)
+    slot_suffix = hashlib.sha1(slot_node_id.encode("utf-8")).hexdigest()[:8]
+    base = f"__km_value_{lowering_index}_{slot_suffix}"
+    candidate = base
+    suffix = 0
+    while candidate in taken:
+        suffix += 1
+        candidate = f"{base}_{suffix}"
+    return candidate
+
+
+def _function_local_names(source_program: SourceProgram, function_name: str) -> set[str]:
+    function = source_program.functions.get(function_name)
+    if function is None:
+        return set()
+    names = {arg.arg for arg in function.node.args.args}
+    for node in ast.walk(function.node):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+    return names
 
 
 def _collect_splice_groups(
@@ -468,7 +699,7 @@ def _collect_splice_groups(
                         lowering=lowering,
                         computation=None,
                         helper_functions=(),
-                        splices=splices,
+                        options=tuple(_single_splice_options(splices)),
                     )
                 )
                 emitted_target_outputs.add(lowering.region.target_output)
@@ -490,13 +721,13 @@ def _collect_splice_groups(
                     lowering=lowering,
                     computation=None,
                     helper_functions=helper_functions,
-                    splices=(splice,),
+                    options=(_SpliceOption((splice,)),),
                 )
             )
             emitted_target_outputs.add(lowering.region.target_output)
             continue
         try:
-            computation = compile_loop_body_delta(lowering.loop_body)
+            computation = compile_loop_body_delta(lowering.loop_body, inputs.scalar_env)
             helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
             helper_function = _compile_delta_helper_function(helper_name, computation)
         except UnsupportedDeltaSemanticsError as exc:
@@ -504,62 +735,79 @@ def _collect_splice_groups(
             continue
 
         branch_failures: list[str] = []
-        splices: list[DeltaSplice] = []
+        options: list[_SpliceOption] = []
 
         for enumerate_branch in (
-            lambda: _enumerate_replacement_delta_splices(
+            lambda: _single_splice_options(
+                _enumerate_replacement_delta_splices(
+                    inputs,
+                    source_bindings,
+                    source_values,
+                    computation,
+                    lowering,
+                    helper_name,
+                )
+            ),
+            lambda: _single_splice_options(
+                _enumerate_output_tail_delta_splices(
+                    inputs,
+                    source_bindings,
+                    source_values,
+                    computation,
+                    lowering,
+                    helper_name,
+                )
+            ),
+            lambda: _enumerate_delta_splice_options(
                 inputs,
                 source_bindings,
                 source_values,
                 computation,
                 lowering,
                 helper_name,
+                lowering_index,
             ),
-            lambda: _enumerate_output_tail_delta_splices(
-                inputs,
-                source_bindings,
-                computation,
-                lowering,
-                helper_name,
+            lambda: _single_splice_options(
+                _enumerate_expression_delta_splices(
+                    inputs,
+                    source_bindings,
+                    source_values,
+                    computation,
+                    lowering,
+                    helper_name,
+                )
             ),
-            lambda: _enumerate_delta_splices(inputs, source_bindings, computation, lowering, helper_name),
-            lambda: _enumerate_expression_delta_splices(
-                inputs,
-                source_bindings,
-                source_values,
-                computation,
-                lowering,
-                helper_name,
-            ),
-            lambda: _enumerate_constant_replacement_splices(
-                inputs,
-                source_values,
-                computation,
-                lowering,
+            lambda: _single_splice_options(
+                _enumerate_constant_replacement_splices(
+                    inputs,
+                    source_values,
+                    computation,
+                    lowering,
+                )
             ),
         ):
             try:
-                for splice in enumerate_branch():
-                    if _append_unique_splice(splices, splice):
-                        if len(splices) >= _MAX_SPLICES_PER_LOWERING:
+                for option in enumerate_branch():
+                    if _append_unique_option(options, option):
+                        if len(options) >= _MAX_SPLICES_PER_LOWERING:
                             break
             except UnsupportedSynthesisError as exc:
                 branch_failures.append(str(exc))
-            if len(splices) >= _MAX_SPLICES_PER_LOWERING:
+            if len(options) >= _MAX_SPLICES_PER_LOWERING:
                 break
 
-        if splices:
+        if options:
             emitted_target_outputs.add(lowering.region.target_output)
-            if _all_constant_replacement_splices(splices):
-                for splice_index, splice in enumerate(splices, start=1):
+            if _all_constant_replacement_options(options):
+                for option_index, option in enumerate(options, start=1):
                     groups.append(
                         _LoweringSpliceGroup(
-                            group_key=(lowering_index, splice_index),
+                            group_key=(lowering_index, option_index),
                             lowering_index=lowering_index,
                             lowering=lowering,
                             computation=computation,
                             helper_functions=(helper_function,),
-                            splices=(splice,),
+                            options=(option,),
                         )
                     )
             else:
@@ -570,7 +818,7 @@ def _collect_splice_groups(
                         lowering=lowering,
                         computation=computation,
                         helper_functions=(helper_function,),
-                        splices=tuple(splices),
+                        options=tuple(options),
                     )
                 )
             continue
@@ -582,34 +830,45 @@ def _collect_splice_groups(
     return groups, failures
 
 
-def _all_constant_replacement_splices(splices: list[DeltaSplice]) -> bool:
-    return bool(splices) and all(splice.metadata.get("kind") == "compiled_delta_constant_replace" for splice in splices)
+def _single_splice_options(splices: Iterable[DeltaSplice]) -> Iterable[_SpliceOption]:
+    for splice in splices:
+        yield _SpliceOption((splice,))
 
 
-def _append_unique_splice(splices: list[DeltaSplice], splice: DeltaSplice) -> bool:
-    signature = _splice_signature(splice)
-    if any(_splice_signature(existing) == signature for existing in splices):
+def _all_constant_replacement_options(options: list[_SpliceOption]) -> bool:
+    return bool(options) and all(
+        len(option.splices) == 1
+        and option.splices[0].metadata.get("kind") == "compiled_delta_constant_replace"
+        for option in options
+    )
+
+
+def _append_unique_option(options: list[_SpliceOption], option: _SpliceOption) -> bool:
+    signature = _option_signature(option)
+    if any(_option_signature(existing) == signature for existing in options):
         return False
-    splices.append(splice)
+    options.append(option)
     return True
 
 
 def _enumerate_composed_patches(groups: list[_LoweringSpliceGroup]) -> Iterable[SynthesisPatch]:
-    usable_groups = [group for group in groups if group.splices]
+    usable_groups = [group for group in groups if group.options]
     if len(usable_groups) < 2:
         return
 
-    beam: list[tuple[_SelectedSplice, ...]] = [()]
+    beam: list[tuple[_SelectedOption, ...]] = [()]
     yielded = 0
     yielded_signatures: set[str] = set()
     for group in usable_groups:
-        next_beam: list[tuple[_SelectedSplice, ...]] = []
+        next_beam: list[tuple[_SelectedOption, ...]] = []
         for selection in beam:
             next_beam.append(selection)
-            if len(selection) >= _COMPOSE_MAX_SPLICES:
+            if _selection_splice_count(selection) >= _COMPOSE_MAX_SPLICES:
                 continue
-            for splice in group.splices[:_COMPOSE_SPLICES_PER_LOWERING]:
-                selected = _SelectedSplice(group, splice)
+            for option in group.options[:_COMPOSE_SPLICES_PER_LOWERING]:
+                if _selection_splice_count(selection) + len(option.splices) > _COMPOSE_MAX_SPLICES:
+                    continue
+                selected = _SelectedOption(group, option)
                 if not _selection_accepts(selection, selected):
                     continue
                 next_beam.append((*selection, selected))
@@ -628,10 +887,10 @@ def _enumerate_composed_patches(groups: list[_LoweringSpliceGroup]) -> Iterable[
 
 
 def _trim_composition_beam(
-    beam: list[tuple[_SelectedSplice, ...]],
-) -> list[tuple[_SelectedSplice, ...]]:
+    beam: list[tuple[_SelectedOption, ...]],
+) -> list[tuple[_SelectedOption, ...]]:
     seen: set[str] = set()
-    unique: list[tuple[_SelectedSplice, ...]] = []
+    unique: list[tuple[_SelectedOption, ...]] = []
     for selection in sorted(beam, key=_selection_sort_key):
         signature = _selection_signature(selection)
         if signature in seen:
@@ -643,21 +902,36 @@ def _trim_composition_beam(
     return unique
 
 
-def _selection_sort_key(selection: tuple[_SelectedSplice, ...]) -> tuple[int, int, str]:
+def _selection_sort_key(selection: tuple[_SelectedOption, ...]) -> tuple[int, int, str]:
     return (
-        -len(selection),
+        -_selection_splice_count(selection),
         sum(selected.group.lowering_index for selected in selection),
         _selection_signature(selection),
     )
 
 
+def _selection_splice_count(selection: tuple[_SelectedOption, ...]) -> int:
+    return sum(len(selected.option.splices) for selected in selection)
+
+
 def _selection_accepts(
-    selection: tuple[_SelectedSplice, ...],
-    candidate: _SelectedSplice,
+    selection: tuple[_SelectedOption, ...],
+    candidate: _SelectedOption,
 ) -> bool:
     if any(selected.group.group_key == candidate.group.group_key for selected in selection):
         return False
-    return _splices_compatible(tuple(selected.splice for selected in selection), candidate.splice)
+    return _splice_sets_compatible(
+        tuple(splice for selected in selection for splice in selected.option.splices),
+        candidate.option.splices,
+    )
+
+
+def _splice_sets_compatible(existing: tuple[DeltaSplice, ...], candidates: tuple[DeltaSplice, ...]) -> bool:
+    for candidate in candidates:
+        if not _splices_compatible(existing, candidate):
+            return False
+        existing = (*existing, candidate)
+    return True
 
 
 def _splices_compatible(existing: tuple[DeltaSplice, ...], candidate: DeltaSplice) -> bool:
@@ -698,15 +972,15 @@ def _splice_expr_replace_keys(splice: DeltaSplice) -> set[SourceNodeId]:
 
 
 def _patch_from_selection(
-    selection: tuple[_SelectedSplice, ...],
+    selection: tuple[_SelectedOption, ...],
     strategy: str,
 ) -> SynthesisPatch:
-    splices = tuple(selected.splice for selected in selection)
+    splices = tuple(splice for selected in selection for splice in selected.option.splices)
     helper_functions = tuple(
         _unique_helper_functions(
             helper_function
             for selected in selection
-            if _splice_uses_helper(selected.splice)
+            if any(_splice_uses_helper(splice) for splice in selected.option.splices)
             for helper_function in selected.group.helper_functions
         )
     )
@@ -779,9 +1053,92 @@ def _merge_kernel_arguments(arguments: Iterable[KernelArgument]) -> tuple[Kernel
     return tuple(merged)
 
 
-def _selection_signature(selection: tuple[_SelectedSplice, ...]) -> str:
+def _slot_with_kernel_arguments(slot: SourceValueSlot, arguments: tuple[KernelArgument, ...]) -> SourceValueSlot:
+    if not arguments:
+        return slot
+    return SourceValueSlot(
+        producer_node_id=slot.producer_node_id,
+        consumer_node_id=slot.consumer_node_id,
+        slot_node_id=slot.slot_node_id,
+        value_name=slot.value_name,
+        value_expr=copy.deepcopy(slot.value_expr),
+        placement=slot.placement,
+        kernel_arguments=_merge_kernel_arguments((*slot.kernel_arguments, *arguments)),
+    )
+
+
+def _replacement_site_with_kernel_arguments(
+    site: _ReplacementSite,
+    arguments: tuple[KernelArgument, ...],
+) -> _ReplacementSite:
+    if not arguments:
+        return site
+    return _ReplacementSite(
+        input_slot=_slot_with_kernel_arguments(site.input_slot, arguments),
+        output_name=site.output_name,
+        consumer_node_id=site.consumer_node_id,
+        dropped_node_ids=site.dropped_node_ids,
+    )
+
+
+def _output_tail_site_with_kernel_arguments(
+    site: _OutputTailSite,
+    arguments: tuple[KernelArgument, ...],
+) -> _OutputTailSite:
+    if not arguments:
+        return site
+    return _OutputTailSite(
+        input_slot=_slot_with_kernel_arguments(site.input_slot, arguments),
+        output_name=site.output_name,
+        consumer_node_id=site.consumer_node_id,
+    )
+
+
+def _scalar_bindings_for_slot(
+    inputs: SynthesisInputs,
+    slot: SourceValueSlot,
+    computation: DeltaComputation,
+) -> tuple[dict[str, ast.expr], tuple[KernelArgument, ...]]:
+    function_name = _source_function_name_for_node(inputs.source_program, slot.producer_node_id)
+    if function_name is None and slot.consumer_node_id is not None:
+        function_name = _source_function_name_for_node(inputs.source_program, slot.consumer_node_id)
+    if function_name is None:
+        return {}, ()
+    return _scalar_bindings_for_kernel(inputs, function_name, computation)
+
+
+def _scalar_bindings_for_kernel(
+    inputs: SynthesisInputs,
+    kernel_name: str,
+    computation: DeltaComputation,
+) -> tuple[dict[str, ast.expr], tuple[KernelArgument, ...]]:
+    bindings: dict[str, ast.expr] = {}
+    arguments: list[KernelArgument] = []
+    for symbol in sorted(_collect_scalar_symbols(computation.value)):
+        binding = inputs.scalar_env.binding(symbol)
+        if binding is None:
+            raise UnsupportedSynthesisError(f"delta scalar {symbol!r} has no host binding")
+        bindings[_scalar_placeholder(symbol)] = ast.Name(id=binding.name, ctx=ast.Load())
+        arguments.append(
+            KernelArgument(
+                kernel_name=kernel_name,
+                arg_name=binding.name,
+                source_expr=copy.deepcopy(binding.source_expr),
+            )
+        )
+    return bindings, tuple(arguments)
+
+
+def _source_function_name_for_node(source_program: SourceProgram, node_id: SourceNodeId | None) -> str | None:
+    if node_id is None:
+        return None
+    source_info = source_program.source_map.get(node_id)
+    return source_info.function_name if source_info is not None else None
+
+
+def _selection_signature(selection: tuple[_SelectedOption, ...]) -> str:
     return "|".join(
-        f"{selected.group.group_key}:{_splice_signature(selected.splice)}"
+        f"{selected.group.group_key}:{_option_signature(selected.option)}"
         for selected in selection
     )
 
@@ -790,22 +1147,28 @@ def _patch_signature(patch: SynthesisPatch) -> str:
     return repr(patch.summary())
 
 
+def _option_signature(option: _SpliceOption) -> str:
+    return "||".join(_splice_signature(splice) for splice in option.splices)
+
+
 def _splice_signature(splice: DeltaSplice) -> str:
     return repr(splice.summary())
 
 
-def _enumerate_delta_splices(
+def _enumerate_delta_splice_options(
     inputs: SynthesisInputs,
     source_bindings: SourceBindingContext,
+    source_values: SourceValueGraph,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
-) -> Iterable[DeltaSplice]:
+    lowering_index: int,
+) -> Iterable[_SpliceOption]:
     if lowering.region.kind != "insertion":
         return
     failures: list[str] = []
     yielded = False
-    for slot in _source_slot_candidates(inputs, computation, lowering):
+    for slot in _source_slot_candidates(inputs, source_values, computation, lowering):
         try:
             for index_bindings in _index_binding_candidates(
                 inputs,
@@ -814,10 +1177,28 @@ def _enumerate_delta_splices(
                 lowering,
                 slot,
             ):
-                load_bindings = _load_bindings_for_slot(inputs, computation, lowering, slot, index_bindings)
+                load_bindings, load_kernel_arguments = _load_bindings_for_slot(
+                    inputs,
+                    computation,
+                    lowering,
+                    slot,
+                    index_bindings,
+                )
                 bindings = {**load_bindings, **index_bindings}
                 yielded = True
-                yield _build_delta_splice(computation, lowering, helper_name, slot, bindings)
+                slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
+                simple_splice = _build_delta_splice(inputs, computation, lowering, helper_name, slot_with_args, bindings)
+                yield _SpliceOption((simple_splice,))
+                yield from _multi_use_value_flow_options_for_slot(
+                    inputs,
+                    source_values,
+                    computation,
+                    lowering,
+                    helper_name,
+                    slot_with_args,
+                    bindings,
+                    lowering_index,
+                )
         except UnsupportedSynthesisError as exc:
             failures.append(f"{slot.value_name}@{slot.producer_node_id}: {exc}")
             continue
@@ -825,6 +1206,64 @@ def _enumerate_delta_splices(
         raise UnsupportedSynthesisError(
             "no source binding candidates for compiled delta; " + "; ".join(failures[:5])
         )
+
+
+def _multi_use_value_flow_options_for_slot(
+    inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+    helper_name: str,
+    slot: SourceValueSlot,
+    bindings: dict[str, ast.expr],
+    lowering_index: int,
+) -> Iterable[_SpliceOption]:
+    if slot.consumer_node_id is None or slot.slot_node_id is None or slot.value_expr is None:
+        return
+    function_name = _source_function_name_for_node(inputs.source_program, slot.consumer_node_id)
+    if function_name is None:
+        function_name = _source_function_name_for_node(inputs.source_program, slot.producer_node_id)
+    if function_name is None:
+        return
+
+    expression_slots = tuple(source_values.expression_slots_for_function(function_name))
+    start_index = _expression_slot_index(expression_slots, slot)
+    if start_index is None:
+        return
+    rewrite_slots = _multi_use_flow_rewrite_slots(slot, expression_slots[start_index:])
+    if len(rewrite_slots) < 2:
+        return
+
+    temp_name = _fresh_multi_use_temp_name(inputs, function_name, lowering_index, slot.slot_node_id)
+    temp_splice = _build_multi_use_temp_splice(
+        inputs,
+        computation,
+        lowering,
+        helper_name,
+        slot,
+        temp_name,
+        bindings,
+    )
+    rewrites = tuple(
+        _build_multi_use_rewrite_splice(lowering, rewrite_slot, temp_name)
+        for rewrite_slot in rewrite_slots
+    )
+    yield _SpliceOption((temp_splice, *rewrites))
+
+
+def _expression_slot_index(
+    expression_slots: tuple[SourceValueSlot, ...],
+    slot: SourceValueSlot,
+) -> int | None:
+    slot_expr = _slot_value_expr(slot)
+    slot_key = ast.dump(slot_expr, include_attributes=False)
+    for index, candidate in enumerate(expression_slots):
+        if candidate.slot_node_id != slot.slot_node_id:
+            continue
+        candidate_key = ast.dump(_slot_value_expr(candidate), include_attributes=False)
+        if candidate_key == slot_key:
+            return index
+    return None
 
 
 def _enumerate_expression_delta_splices(
@@ -841,7 +1280,7 @@ def _enumerate_expression_delta_splices(
     failures: list[str] = []
     yielded = False
     seen: set[tuple[SourceNodeId | None, str]] = set()
-    for base_slot in _source_slot_candidates(inputs, computation, lowering):
+    for base_slot in _source_slot_candidates(inputs, source_values, computation, lowering):
         source_info = inputs.source_program.source_map.get(base_slot.producer_node_id)
         if source_info is None:
             continue
@@ -861,10 +1300,23 @@ def _enumerate_expression_delta_splices(
                     lowering,
                     slot,
                 ):
-                    load_bindings = _load_bindings_for_slot(inputs, computation, lowering, slot, index_bindings)
+                    load_bindings, load_kernel_arguments = _load_bindings_for_slot(
+                        inputs,
+                        computation,
+                        lowering,
+                        slot,
+                        index_bindings,
+                    )
                     bindings = {**load_bindings, **index_bindings}
                     yielded = True
-                    yield _build_expression_delta_splice(computation, lowering, helper_name, slot, bindings)
+                    yield _build_expression_delta_splice(
+                        inputs,
+                        computation,
+                        lowering,
+                        helper_name,
+                        _slot_with_kernel_arguments(slot, load_kernel_arguments),
+                        bindings,
+                    )
             except UnsupportedSynthesisError as exc:
                 failures.append(f"{slot.value_name}@{slot.slot_node_id}: {exc}")
                 continue
@@ -880,26 +1332,26 @@ def _enumerate_constant_replacement_splices(
     computation: DeltaComputation,
     lowering: DeltaLowering,
 ) -> Iterable[DeltaSplice]:
-    target_constants = _small_integer_constants_in_delta(computation)
-    if not target_constants:
+    target_values = _small_constant_replacement_targets(inputs, computation)
+    if not target_values:
         return
 
     yielded = False
-    seen: set[tuple[SourceNodeId | None, int, int]] = set()
+    seen: set[tuple[SourceNodeId | None, int, str]] = set()
     for function_name in sorted(inputs.source_program.kernels):
         for slot in source_values.expression_slots_for_function(function_name):
             source_value = _constant_slot_value(slot)
             if source_value is None or source_value == 0:
                 continue
-            for target_value in target_constants:
-                if target_value == source_value:
+            for target in target_values:
+                if target.value == source_value:
                     continue
-                key = (slot.slot_node_id, source_value, target_value)
+                key = (slot.slot_node_id, source_value, target.label)
                 if key in seen:
                     continue
                 seen.add(key)
                 yielded = True
-                yield _build_constant_replacement_splice(lowering, slot, target_value)
+                yield _build_constant_replacement_splice(inputs, lowering, slot, target)
     if not yielded:
         raise UnsupportedSynthesisError("no source integer constants available for compiled delta constants")
 
@@ -918,7 +1370,7 @@ def _enumerate_replacement_delta_splices(
     if consumer_arg_index is None:
         return
 
-    for base_slot in _source_slot_candidates(inputs, computation, lowering):
+    for base_slot in _source_slot_candidates(inputs, source_values, computation, lowering):
         try:
             for site in _replacement_sites_for_slot(
                 inputs.source_program,
@@ -934,14 +1386,16 @@ def _enumerate_replacement_delta_splices(
                     lowering,
                     site.input_slot,
                 ):
-                    load_bindings = _load_bindings_for_slot(
+                    load_bindings, load_kernel_arguments = _load_bindings_for_slot(
                         inputs,
                         computation,
                         lowering,
                         site.input_slot,
                         index_bindings,
                     )
+                    site = _replacement_site_with_kernel_arguments(site, load_kernel_arguments)
                     yield _build_replacement_delta_splice(
+                        inputs,
                         computation,
                         lowering,
                         helper_name,
@@ -955,6 +1409,7 @@ def _enumerate_replacement_delta_splices(
 def _enumerate_output_tail_delta_splices(
     inputs: SynthesisInputs,
     source_bindings: SourceBindingContext,
+    source_values: SourceValueGraph,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
@@ -966,7 +1421,7 @@ def _enumerate_output_tail_delta_splices(
     failures: list[str] = []
     saw_slot = False
     index_symbols = _output_tail_index_symbols(computation, lowering)
-    for base_slot in _source_slot_candidates(inputs, computation, lowering):
+    for base_slot in _source_slot_candidates(inputs, source_values, computation, lowering):
         saw_slot = True
         for site in _output_tail_sites_for_slot(inputs, base_slot, computation, lowering):
             try:
@@ -979,15 +1434,17 @@ def _enumerate_output_tail_delta_splices(
                     index_symbols,
                     scope_node_id=site.consumer_node_id,
                 ):
-                    load_bindings = _load_bindings_for_slot(
+                    load_bindings, load_kernel_arguments = _load_bindings_for_slot(
                         inputs,
                         computation,
                         lowering,
                         site.input_slot,
                         index_bindings,
                     )
+                    site = _output_tail_site_with_kernel_arguments(site, load_kernel_arguments)
                     yielded = True
                     yield _build_output_tail_delta_splice(
+                        inputs,
                         computation,
                         lowering,
                         helper_name,
@@ -1003,12 +1460,14 @@ def _enumerate_output_tail_delta_splices(
 
 
 def _build_replacement_delta_splice(
+    inputs: SynthesisInputs,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
     site: _ReplacementSite,
     bindings: dict[str, ast.expr],
 ) -> DeltaSplice:
+    scalar_bindings, scalar_arguments = _scalar_bindings_for_slot(inputs, site.input_slot, computation)
     helper_args = [
         ast.Name(id=placeholder, ctx=ast.Load())
         for placeholder in _helper_parameter_names(computation)
@@ -1028,7 +1487,7 @@ def _build_replacement_delta_splice(
                 producer_node_id=site.input_slot.producer_node_id,
                 consumer_node_id=site.consumer_node_id,
                 value_name=site.output_name,
-                kernel_arguments=site.input_slot.kernel_arguments,
+                kernel_arguments=_merge_kernel_arguments((*site.input_slot.kernel_arguments, *scalar_arguments)),
             ),
             input_holes=tuple(_source_holes_for_bindings(site.input_slot, computation)),
             dropped_node_ids=site.dropped_node_ids,
@@ -1036,6 +1495,7 @@ def _build_replacement_delta_splice(
         fragment=fragment,
         bindings={
             "__slot_output": ast.Name(id=site.output_name, ctx=ast.Store()),
+            **scalar_bindings,
             **bindings,
         },
         metadata={
@@ -1049,12 +1509,14 @@ def _build_replacement_delta_splice(
 
 
 def _build_output_tail_delta_splice(
+    inputs: SynthesisInputs,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
     site: _OutputTailSite,
     bindings: dict[str, ast.expr],
 ) -> DeltaSplice:
+    scalar_bindings, scalar_arguments = _scalar_bindings_for_slot(inputs, site.input_slot, computation)
     helper_args = [
         ast.Name(id=placeholder, ctx=ast.Load())
         for placeholder in _helper_parameter_names(computation)
@@ -1074,7 +1536,7 @@ def _build_output_tail_delta_splice(
                 producer_node_id=site.input_slot.producer_node_id,
                 consumer_node_id=site.consumer_node_id,
                 value_name=site.output_name,
-                kernel_arguments=site.input_slot.kernel_arguments,
+                kernel_arguments=_merge_kernel_arguments((*site.input_slot.kernel_arguments, *scalar_arguments)),
             ),
             input_holes=tuple(_source_holes_for_bindings(site.input_slot, computation)),
             placement="before_consumer",
@@ -1082,6 +1544,7 @@ def _build_output_tail_delta_splice(
         fragment=fragment,
         bindings={
             "__slot_output": ast.Name(id=site.output_name, ctx=ast.Store()),
+            **scalar_bindings,
             **bindings,
         },
         metadata={
@@ -1192,6 +1655,7 @@ def _output_tail_sites_for_slot(
                 consumer_node_id=consumer_node_id,
                 value_name=input_slot.value_name,
                 value_expr=_slot_value_expr(input_slot),
+                placement=input_slot.placement,
                 kernel_arguments=external_arguments,
             ),
             output_name=output_name,
@@ -1201,12 +1665,14 @@ def _output_tail_sites_for_slot(
 
 
 def _build_delta_splice(
+    inputs: SynthesisInputs,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
     slot: SourceValueSlot,
     bindings: dict[str, ast.expr],
 ) -> DeltaSplice:
+    scalar_bindings, scalar_arguments = _scalar_bindings_for_slot(inputs, slot, computation)
     helper_args = [
         ast.Name(id=placeholder, ctx=ast.Load())
         for placeholder in _helper_parameter_names(computation)
@@ -1222,14 +1688,17 @@ def _build_delta_splice(
         ),
     )
     fragment = DeltaFragment(statements=(statement,), output_name=value_name)
+    slot = _slot_with_kernel_arguments(slot, scalar_arguments)
     return DeltaSplice(
         cut=SourceCut(
             slot=slot,
             input_holes=tuple(_source_holes_for_bindings(slot, computation)),
+            placement=slot.placement,
         ),
         fragment=fragment,
         bindings={
             "__slot_output": ast.Name(id=value_name, ctx=ast.Store()),
+            **scalar_bindings,
             **bindings,
         },
         metadata={
@@ -1242,12 +1711,14 @@ def _build_delta_splice(
 
 
 def _build_expression_delta_splice(
+    inputs: SynthesisInputs,
     computation: DeltaComputation,
     lowering: DeltaLowering,
     helper_name: str,
     slot: SourceValueSlot,
     bindings: dict[str, ast.expr],
 ) -> DeltaSplice:
+    scalar_bindings, scalar_arguments = _scalar_bindings_for_slot(inputs, slot, computation)
     helper_args = [
         ast.Name(id=placeholder, ctx=ast.Load())
         for placeholder in _helper_parameter_names(computation)
@@ -1262,6 +1733,7 @@ def _build_expression_delta_splice(
         ),
     )
     fragment = DeltaFragment(statements=(statement,), output_name=None)
+    slot = _slot_with_kernel_arguments(slot, scalar_arguments)
     return DeltaSplice(
         cut=SourceCut(
             slot=slot,
@@ -1269,7 +1741,7 @@ def _build_expression_delta_splice(
             placement="replace_expr",
         ),
         fragment=fragment,
-        bindings=dict(bindings),
+        bindings={**scalar_bindings, **bindings},
         metadata={
             "kind": "compiled_delta_expression_replace",
             "target_anchor": lowering.region.target_anchor,
@@ -1280,17 +1752,19 @@ def _build_expression_delta_splice(
 
 
 def _build_constant_replacement_splice(
+    inputs: SynthesisInputs,
     lowering: DeltaLowering,
     slot: SourceValueSlot,
-    target_value: int,
+    target: _ConstantReplacementTarget,
 ) -> DeltaSplice:
+    kernel_arguments = _constant_replacement_kernel_arguments(inputs, slot, target)
     statement = ast.Assign(
         targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
-        value=ast.Constant(value=target_value),
+        value=copy.deepcopy(target.expr),
     )
     return DeltaSplice(
         cut=SourceCut(
-            slot=slot,
+            slot=_slot_with_kernel_arguments(slot, kernel_arguments),
             placement="replace_expr",
         ),
         fragment=DeltaFragment(statements=(statement,), output_name=None),
@@ -1300,9 +1774,31 @@ def _build_constant_replacement_splice(
             "target_anchor": lowering.region.target_anchor,
             "target_output": lowering.region.target_output,
             "source_value": slot.value_name,
-            "target_value": target_value,
+            "target_value": target.label,
             "uses_helper": False,
         },
+    )
+
+
+def _constant_replacement_kernel_arguments(
+    inputs: SynthesisInputs,
+    slot: SourceValueSlot,
+    target: _ConstantReplacementTarget,
+) -> tuple[KernelArgument, ...]:
+    if target.scalar_symbol is None:
+        return ()
+    function_name = _source_function_name_for_node(inputs.source_program, slot.producer_node_id)
+    if function_name is None:
+        return ()
+    binding = inputs.scalar_env.binding(target.scalar_symbol)
+    if binding is None:
+        raise UnsupportedSynthesisError(f"delta scalar {target.scalar_symbol!r} has no host binding")
+    return (
+        KernelArgument(
+            kernel_name=function_name,
+            arg_name=target.scalar_symbol,
+            source_expr=copy.deepcopy(binding.source_expr),
+        ),
     )
 
 
@@ -1368,8 +1864,8 @@ def _pointwise_source_kernel_loop_program_groups(
     if len(pre_stage.var_ranges) != 2 or len(final_stage.var_ranges) != 2:
         raise UnsupportedSynthesisError("source value-flow pointwise synthesis requires two rank-2 stages")
 
-    pre_computation = compile_loop_body_delta(pre_stage)
-    final_computation = compile_loop_body_delta(final_stage)
+    pre_computation = compile_loop_body_delta(pre_stage, inputs.scalar_env)
+    final_computation = compile_loop_body_delta(final_stage, inputs.scalar_env)
     pre_helper_name = f"{_fresh_helper_name(inputs.source_program, lowering_index)}_pre"
     post_helper_name = f"{_fresh_helper_name(inputs.source_program, lowering_index)}_post"
     pre_helper = _compile_delta_helper_function(pre_helper_name, pre_computation)
@@ -1400,7 +1896,7 @@ def _pointwise_source_kernel_loop_program_groups(
                 lowering=lowering,
                 computation=pre_computation,
                 helper_functions=(pre_helper,),
-                splices=(pre_splice,),
+                options=(_SpliceOption((pre_splice,)),),
             )
             splice_index += 1
 
@@ -1420,7 +1916,7 @@ def _pointwise_source_kernel_loop_program_groups(
             lowering=lowering,
             computation=final_computation,
             helper_functions=(post_helper,),
-            splices=(post_splice,),
+            options=(_SpliceOption((post_splice,)),),
         )
         splice_index += 1
 
@@ -1445,6 +1941,13 @@ def _build_source_value_edge_splice(
         stage,
         edge,
     )
+    scalar_bindings, scalar_arguments = _scalar_bindings_for_kernel(
+        inputs,
+        edge.kernel_name,
+        computation,
+    )
+    bindings = {**scalar_bindings, **bindings}
+    kernel_arguments = _merge_kernel_arguments((*kernel_arguments, *scalar_arguments))
     output_name = None
     if edge.placement == "before_consumer":
         bindings = {
@@ -1485,6 +1988,7 @@ def _source_value_edge_slot(
         slot_node_id=edge.slot.slot_node_id,
         value_name=edge.slot.value_name,
         value_expr=copy.deepcopy(edge.slot.value_expr),
+        placement=edge.slot.placement,
         kernel_arguments=_merge_kernel_arguments((*edge.slot.kernel_arguments, *kernel_arguments)),
     )
 
@@ -1535,7 +2039,15 @@ def _source_value_edge_stage_bindings(
             arg_name, kernel_argument = _kernel_arg_for_source_value_edge_external_tensor(inputs, edge, external_arg)
             if kernel_argument is not None:
                 kernel_arguments.append(kernel_argument)
-            bindings[placeholder] = _external_tensor_load_expr(computation.value, buffer, arg_name, index_bindings)
+            input_shape = _input_buffer_shape_from_buffers(lowering, input_buffers, buffer)
+            kernel_arguments.extend(_external_tensor_shape_kernel_arguments(edge.kernel_name, arg_name, input_shape))
+            bindings[placeholder] = _external_tensor_load_expr(
+                computation.value,
+                buffer,
+                arg_name,
+                index_bindings,
+                input_shape,
+            )
     if not bindings:
         raise UnsupportedSynthesisError("source value edge could not bind any stage inputs")
     return bindings, tuple(kernel_arguments)
@@ -3090,40 +3602,62 @@ def _helper_parameter_names(computation: DeltaComputation) -> list[str]:
     return [
         *(_load_placeholder(buffer) for buffer in sorted(_collect_load_buffers(computation.value))),
         *(_index_placeholder(symbol) for symbol in sorted(_collect_index_symbols(computation.value))),
+        *(_scalar_placeholder(symbol) for symbol in sorted(_collect_scalar_symbols(computation.value))),
     ]
 
 
 def _source_slot_candidates(
     inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
     computation: DeltaComputation,
     lowering: DeltaLowering,
 ) -> Iterable[SourceValueSlot]:
-    seen: set[SourceNodeId] = set()
-    correspondence_slot = _source_slot_from_correspondence(inputs, lowering)
-    if correspondence_slot is not None:
-        seen.add(correspondence_slot.producer_node_id)
-        yield correspondence_slot
+    seen: set[tuple[SourceNodeId, SourceNodeId | None, SourceNodeId | None, str, str]] = set()
 
+    def collect_slots(source_node_id: SourceNodeId) -> list[SourceValueSlot]:
+        result: list[SourceValueSlot] = []
+        for slot in source_values.value_slots_for_source_node(source_node_id):
+            key = (
+                slot.producer_node_id,
+                slot.consumer_node_id,
+                slot.slot_node_id,
+                slot.value_name,
+                slot.placement,
+            )
+            if key in seen:
+                continue
+            if not _source_slot_is_compatible(inputs, slot, computation, lowering):
+                continue
+            seen.add(key)
+            result.append(slot)
+        return result
+
+    correspondence_node = _source_node_from_correspondence(inputs, lowering)
+    if correspondence_node is not None:
+        yield from collect_slots(correspondence_node)
+
+    runtime_slots: list[SourceValueSlot] = []
     for snapshot in inputs.source_runtime.capture.snapshots:
-        if snapshot.source_node_id is None or snapshot.source_node_id in seen:
+        if snapshot.source_node_id is None:
             continue
-        if not _slot_rank_is_compatible(snapshot, computation, lowering):
-            continue
-        source_info = inputs.source_program.source_map.get(snapshot.source_node_id)
-        if source_info is None or source_info.kind != "assignment":
-            continue
-        value_name = snapshot.assigned_name or source_info.name
-        if value_name is None:
-            continue
-        seen.add(snapshot.source_node_id)
-        yield SourceValueSlot(
-            producer_node_id=snapshot.source_node_id,
-            consumer_node_id=_next_statement_after_node(inputs.source_program, snapshot.source_node_id),
-            value_name=str(value_name),
-        )
+        runtime_slots.extend(collect_slots(snapshot.source_node_id))
+    yield from sorted(runtime_slots, key=lambda slot: _source_slot_priority(inputs.source_program, slot))
 
 
-def _source_slot_from_correspondence(inputs: SynthesisInputs, lowering: DeltaLowering) -> SourceValueSlot | None:
+def _source_slot_priority(source_program: SourceProgram, slot: SourceValueSlot) -> tuple[int, int, int, str]:
+    source_info = source_program.source_map.get(slot.producer_node_id)
+    line = source_info.span.line if source_info is not None and source_info.span.line is not None else -1
+    is_assignment = source_info is not None and source_info.kind == "assignment"
+    is_after_producer = slot.placement == "after_producer"
+    return (
+        0 if is_assignment else 1,
+        0 if is_after_producer else 1,
+        -line,
+        slot.value_name,
+    )
+
+
+def _source_node_from_correspondence(inputs: SynthesisInputs, lowering: DeltaLowering) -> SourceNodeId | None:
     match = next(
         (candidate for candidate in inputs.correspondence.matches if candidate.fx_node_id == lowering.region.source_anchor),
         None,
@@ -3133,15 +3667,19 @@ def _source_slot_from_correspondence(inputs: SynthesisInputs, lowering: DeltaLow
     source_info = inputs.source_program.source_map.get(match.source_node_id)
     if source_info is not None and source_info.kind != "assignment":
         return None
-    value_name = match.debug.get("source_name") or (source_info.name if source_info is not None else None)
-    if value_name is None:
-        return None
-    consumer_id = _next_statement_after_node(inputs.source_program, match.source_node_id)
-    return SourceValueSlot(
-        producer_node_id=match.source_node_id,
-        consumer_node_id=consumer_id,
-        value_name=str(value_name),
-    )
+    return match.source_node_id
+
+
+def _source_slot_is_compatible(
+    inputs: SynthesisInputs,
+    slot: SourceValueSlot,
+    computation: DeltaComputation,
+    lowering: DeltaLowering,
+) -> bool:
+    snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
+    if snapshot is None:
+        return True
+    return _slot_rank_is_compatible(snapshot, computation, lowering)
 
 
 def _load_bindings_for_slot(
@@ -3150,20 +3688,22 @@ def _load_bindings_for_slot(
     lowering: DeltaLowering,
     slot: SourceValueSlot,
     index_bindings: dict[str, ast.expr],
-) -> dict[str, ast.expr]:
+) -> tuple[dict[str, ast.expr], tuple[KernelArgument, ...]]:
     load_buffers = sorted(_collect_load_buffers(computation.value))
     if not load_buffers:
-        return {}
+        return {}, ()
     buffer_origins = _input_buffer_origins(lowering)
     if not buffer_origins:
         if len(load_buffers) > 1:
             raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
-        return {
-            _load_placeholder(load_buffers[0]): _slot_value_expr(slot),
-        }
+        return {_load_placeholder(load_buffers[0]): _slot_value_expr(slot)}, ()
 
     bindings: dict[str, ast.expr] = {}
+    kernel_arguments: list[KernelArgument] = []
     visiting: set[str] = set()
+    kernel_name = _source_function_name_for_node(inputs.source_program, slot.consumer_node_id)
+    if kernel_name is None:
+        kernel_name = _source_function_name_for_node(inputs.source_program, slot.producer_node_id)
 
     def bind_buffer(buffer: str) -> None:
         placeholder = _load_placeholder(buffer)
@@ -3182,6 +3722,17 @@ def _load_bindings_for_slot(
         arg_name = _external_tensor_arg_name(inputs, origin)
         if arg_name is None:
             raise UnsupportedSynthesisError(f"cannot bind external delta input {origin!r}")
+        input_shape = _input_buffer_shape(lowering, buffer)
+        if kernel_name is None:
+            raise UnsupportedSynthesisError(f"cannot add kernel argument for external delta input {origin!r}")
+        kernel_arguments.append(
+            KernelArgument(
+                kernel_name=kernel_name,
+                arg_name=arg_name,
+                source_expr=ast.Name(id=arg_name, ctx=ast.Load()),
+            )
+        )
+        kernel_arguments.extend(_external_tensor_shape_kernel_arguments(kernel_name, arg_name, input_shape))
         for index in _load_index_exprs_for_buffer(computation.value, buffer):
             for dependency in sorted(_collect_load_buffers(index)):
                 if dependency != buffer:
@@ -3191,6 +3742,7 @@ def _load_bindings_for_slot(
             buffer,
             arg_name,
             {**index_bindings, **bindings},
+            input_shape,
         )
         visiting.remove(buffer)
 
@@ -3198,7 +3750,7 @@ def _load_bindings_for_slot(
         bind_buffer(buffer)
     if len(bindings) != len(load_buffers):
         raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
-    return bindings
+    return bindings, _merge_kernel_arguments(kernel_arguments)
 
 
 def _input_buffer_origins(lowering: DeltaLowering) -> dict[str, str]:
@@ -3252,6 +3804,41 @@ def _input_buffer_placeholder_index(
     if len(candidates) == 1:
         return candidates[0]
     return None
+
+
+def _input_buffer_shape(lowering: DeltaLowering, buffer_name: str) -> tuple[int, ...]:
+    if lowering.loop_body is not None:
+        input_buffers = lowering.loop_body.input_buffers
+    elif lowering.loop_program is not None:
+        input_buffers = tuple(
+            input_buffer
+            for stage in lowering.loop_program.stages
+            for input_buffer in stage.input_buffers
+        )
+    else:
+        input_buffers = ()
+    return _input_buffer_shape_from_buffers(lowering, input_buffers, buffer_name)
+
+
+def _input_buffer_shape_from_buffers(
+    lowering: DeltaLowering,
+    input_buffers: tuple[InductorInputBuffer, ...],
+    buffer_name: str,
+) -> tuple[int, ...]:
+    matches = [input_buffer for input_buffer in input_buffers if input_buffer.buffer_name == buffer_name]
+    if not matches:
+        raise UnsupportedSynthesisError(f"cannot find Inductor input buffer {buffer_name!r}")
+    placeholder_index = _input_buffer_placeholder_index(lowering, matches[0])
+    if placeholder_index is None or placeholder_index >= len(lowering.placeholder_inputs):
+        if matches[0].shape:
+            try:
+                return tuple(int(dim) for dim in matches[0].shape)
+            except ValueError as exc:
+                raise UnsupportedSynthesisError(
+                    f"cannot infer concrete shape for Inductor input buffer {buffer_name!r}: {matches[0].shape}"
+                ) from exc
+        return ()
+    return tuple(int(dim) for dim in lowering.placeholder_inputs[placeholder_index].shape)
 
 
 def _input_buffer_matches_tensor(input_buffer: InductorInputBuffer, tensor: torch.Tensor) -> bool:
@@ -3337,6 +3924,7 @@ def _external_tensor_load_expr(
     buffer: str,
     arg_name: str,
     index_bindings: dict[str, ast.expr],
+    input_shape: tuple[int, ...] = (),
 ) -> ast.expr:
     indexes = _load_index_exprs_for_buffer(expr, buffer)
     if not indexes:
@@ -3349,7 +3937,7 @@ def _external_tensor_load_expr(
         if key in seen:
             continue
         seen.add(key)
-        index_exprs.append(index_expr)
+        index_exprs.append(_replace_tensor_stride_constants(index_expr, arg_name, input_shape))
     if len(index_exprs) != 1:
         raise UnsupportedSynthesisError(f"external delta input {buffer!r} uses multiple load indexes")
     return ast.Call(
@@ -3363,6 +3951,99 @@ def _external_tensor_load_expr(
         ],
         keywords=[],
     )
+
+
+def _external_tensor_shape_kernel_arguments(
+    kernel_name: str,
+    arg_name: str,
+    input_shape: tuple[int, ...],
+) -> tuple[KernelArgument, ...]:
+    return tuple(
+        KernelArgument(
+            kernel_name=kernel_name,
+            arg_name=_external_tensor_dim_arg_name(arg_name, dim),
+            source_expr=ast.Call(
+                func=ast.Name(id="int", ctx=ast.Load()),
+                args=[
+                    ast.Subscript(
+                        value=ast.Attribute(
+                            value=ast.Name(id=arg_name, ctx=ast.Load()),
+                            attr="shape",
+                            ctx=ast.Load(),
+                        ),
+                        slice=ast.Constant(value=dim),
+                        ctx=ast.Load(),
+                    )
+                ],
+                keywords=[],
+            ),
+        )
+        for dim in _dynamic_stride_shape_dims(input_shape)
+    )
+
+
+def _dynamic_stride_shape_dims(input_shape: tuple[int, ...]) -> tuple[int, ...]:
+    if len(input_shape) <= 1:
+        return ()
+    return tuple(range(1, len(input_shape)))
+
+
+def _replace_tensor_stride_constants(
+    expr: ast.expr,
+    arg_name: str,
+    input_shape: tuple[int, ...],
+) -> ast.expr:
+    if len(input_shape) <= 1:
+        return expr
+
+    stride_replacements = _row_major_stride_replacements(arg_name, input_shape)
+    if not stride_replacements:
+        return expr
+
+    class Rewriter(ast.NodeTransformer):
+        def visit_Constant(self, node: ast.Constant):
+            if isinstance(node.value, int) and not isinstance(node.value, bool):
+                replacement = stride_replacements.get(int(node.value))
+                if replacement is not None:
+                    return copy.deepcopy(replacement)
+            return node
+
+    rewritten = Rewriter().visit(copy.deepcopy(expr))
+    if not isinstance(rewritten, ast.expr):
+        raise UnsupportedSynthesisError("tensor stride rewrite did not produce an expression")
+    return rewritten
+
+
+def _row_major_stride_replacements(
+    arg_name: str,
+    input_shape: tuple[int, ...],
+) -> dict[int, ast.expr]:
+    replacements: dict[int, ast.expr] = {}
+    strides = _row_major_strides(input_shape)
+    for axis, stride in enumerate(strides[:-1]):
+        if stride == 1:
+            continue
+        trailing_dims = tuple(range(axis + 1, len(input_shape)))
+        if not trailing_dims:
+            continue
+        expr = _external_tensor_stride_expr(arg_name, trailing_dims)
+        if stride in replacements:
+            replacements.pop(stride, None)
+            continue
+        replacements[stride] = expr
+    return replacements
+
+
+def _external_tensor_stride_expr(arg_name: str, dims: tuple[int, ...]) -> ast.expr:
+    factors = [ast.Name(id=_external_tensor_dim_arg_name(arg_name, dim), ctx=ast.Load()) for dim in dims]
+    result = factors[0]
+    for factor in factors[1:]:
+        result = ast.BinOp(left=result, op=ast.Mult(), right=factor)
+    return result
+
+
+def _external_tensor_dim_arg_name(arg_name: str, dim: int) -> str:
+    return f"__km_shape_{_identifier_suffix(arg_name)}_dim_{dim}"
 
 
 def _load_index_exprs_for_buffer(expr: DeltaExpr | object, buffer: str) -> tuple[DeltaExpr | object, ...]:
@@ -3403,23 +4084,48 @@ def _constant_slot_value(slot: SourceValueSlot) -> int | None:
     return value
 
 
-def _small_integer_constants_in_delta(computation: DeltaComputation) -> tuple[int, ...]:
-    constants: set[int] = set()
+def _small_constant_replacement_targets(
+    inputs: SynthesisInputs,
+    computation: DeltaComputation,
+) -> tuple[_ConstantReplacementTarget, ...]:
+    targets: dict[str, _ConstantReplacementTarget] = {}
 
     def visit(value: DeltaExpr | object) -> None:
         if isinstance(value, DeltaExpr):
+            if value.op == "scalar" and len(value.args) == 1:
+                symbol = value.args[0]
+                if isinstance(symbol, str):
+                    binding = inputs.scalar_env.binding(symbol)
+                    if binding is not None:
+                        add_scalar_target(binding.value, symbol)
             for arg in value.args:
                 visit(arg)
             return
-        if isinstance(value, bool) or not isinstance(value, int):
+        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
             return
-        if value == 0 or abs(value) > 8:
+        add_target(value, ast.Constant(value=value), str(value))
+
+    def add_target(value: object, expr: ast.expr, label: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
             return
-        constants.add(value)
+        targets.setdefault(label, _ConstantReplacementTarget(value=value, expr=expr, label=label))
+
+    def add_scalar_target(value: object, symbol: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
+            return
+        targets.setdefault(
+            symbol,
+            _ConstantReplacementTarget(
+                value=value,
+                expr=ast.Name(id=symbol, ctx=ast.Load()),
+                label=symbol,
+                scalar_symbol=symbol,
+            ),
+        )
 
     visit(computation.store_index)
     visit(computation.value)
-    return tuple(sorted(constants, key=lambda item: (abs(item), item)))
+    return tuple(sorted(targets.values(), key=lambda item: (abs(item.value), item.value, item.label)))
 
 
 def _slot_rank_is_compatible(
@@ -3525,6 +4231,8 @@ def _source_holes_for_bindings(slot: SourceValueSlot, computation: DeltaComputat
         )
     for symbol in sorted(_collect_index_symbols(computation.value)):
         yield SourceValueHole(_index_placeholder(symbol), value_name=symbol)
+    for symbol in sorted(_collect_scalar_symbols(computation.value)):
+        yield SourceValueHole(_scalar_placeholder(symbol), value_name=symbol)
 
 
 def _semantic_index_symbols(computation: DeltaComputation, lowering: DeltaLowering | None) -> list[str]:
@@ -3671,6 +4379,12 @@ def _delta_expr_to_ast(expr: DeltaExpr | object, bindings: dict[str, ast.expr]) 
     if not isinstance(expr, DeltaExpr):
         return _literal_expr(expr)
 
+    if expr.op == "scalar" and len(expr.args) == 1:
+        placeholder = _scalar_placeholder(str(expr.args[0]))
+        if placeholder not in bindings:
+            raise UnsupportedSynthesisError(f"no source binding for delta scalar {expr.args[0]!r}")
+        return copy.deepcopy(bindings[placeholder])
+
     if expr.op == "load" and len(expr.args) == 2:
         placeholder = _load_placeholder(str(expr.args[0]))
         if placeholder not in bindings:
@@ -3761,12 +4475,25 @@ def _collect_index_symbols(expr: DeltaExpr | object) -> set[str]:
     return symbols
 
 
+def _collect_scalar_symbols(expr: DeltaExpr | object) -> set[str]:
+    if not isinstance(expr, DeltaExpr):
+        return set()
+    symbols = {str(expr.args[0])} if expr.op == "scalar" and expr.args else set()
+    for arg in expr.args:
+        symbols.update(_collect_scalar_symbols(arg))
+    return symbols
+
+
 def _load_placeholder(buffer: str) -> str:
     return f"__load_{_identifier_suffix(buffer)}"
 
 
 def _index_placeholder(symbol: str) -> str:
     return f"__index_{_identifier_suffix(symbol)}"
+
+
+def _scalar_placeholder(symbol: str) -> str:
+    return symbol
 
 
 def _identifier_suffix(value: str) -> str:

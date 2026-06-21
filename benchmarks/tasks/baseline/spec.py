@@ -4,5 +4,5 @@ SPEC = {
     "score": {"type": "scaled_dot"},
     "mask": {"type": "none"},
     "norm": {"type": "softmax"},
+    "benchmark": {"speedup": False},
 }
-

@@ -23,6 +23,7 @@ from kernmorph.fx_values import FxValueCapture, FxValueSnapshot, capture_fx_valu
 from kernmorph.graph_diff import OverlayGraph, diff_fx_graphs
 from kernmorph.inductor_bridge import InductorBridgeError, compile_fx_with_inductor_program
 from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES, read_method_inputs
+from kernmorph.scalars import ScalarEnvironment, build_scalar_environment
 from kernmorph.source_ir import SourceNodeInfo, SourceProgram
 from kernmorph.source_runtime import SourceRuntimeCaptureResult, capture_source_triton_values_for_task
 from kernmorph.synthesis import UnsupportedSynthesisError, SynthesisInputs, summarize_source, synthesize_candidate_for_task
@@ -154,6 +155,7 @@ class PipelineEvidence:
     target_fx_values: FxValueCapture
     source_runtime: SourceRuntimeCaptureResult
     correspondence: ExecutionCorrespondence
+    scalar_env: ScalarEnvironment
     delta_lowerings: tuple[DeltaLowering, ...]
     synthesis_inputs: SynthesisInputs
 
@@ -166,6 +168,7 @@ class PipelineEvidence:
             "target_graph_value_capture": self.target_fx_values.summary(),
             "source_triton_value_capture": self.source_runtime.summary(),
             "execution_correspondence": self.correspondence.summary(),
+            "scalar_environment": self.scalar_env.summary(),
             "delta_lowerings": [lowering.summary() for lowering in self.delta_lowerings],
         }
 
@@ -184,7 +187,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
 
     # One sample run drives all later evidence: FX values, source runtime values,
     # and any concrete inputs needed to lower isolated delta subgraphs.
-    example_inputs = make_example_inputs(task_dir)
+    example_inputs = make_example_inputs(task_dir, device=_pipeline_witness_device())
     graphs = export_task_graphs(task_dir, example_inputs=example_inputs)
     overlay = diff_fx_graphs(graphs.source_graph_module, graphs.target_graph_module)
     regions = tuple(find_replacement_regions(overlay))
@@ -193,6 +196,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
     target_fx_values = capture_fx_values(graphs.target_graph_module, example_inputs)
     source_runtime = capture_source_triton_values_for_task(task_dir, example_inputs)
     source_program = source_runtime.source_program
+    scalar_env = build_scalar_environment(source_program, example_inputs)
     correspondence = infer_execution_correspondence(source_fx_values, source_runtime.capture)
 
     lowerings = tuple(
@@ -210,6 +214,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         source_runtime=source_runtime,
         correspondence=correspondence,
         delta_lowerings=lowerings,
+        scalar_env=scalar_env,
         artifact_adapters=_artifact_adapters_for_task(task_dir),
     )
     return PipelineEvidence(
@@ -223,6 +228,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         target_fx_values=target_fx_values,
         source_runtime=source_runtime,
         correspondence=correspondence,
+        scalar_env=scalar_env,
         delta_lowerings=lowerings,
         synthesis_inputs=synthesis_inputs,
     )
@@ -232,6 +238,10 @@ def _artifact_adapters_for_task(task_dir: Path):
     from benchmarks.lib.artifact_adapters import artifact_adapters_for_task
 
     return artifact_adapters_for_task(task_dir)
+
+
+def _pipeline_witness_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def format_pipeline_evidence(

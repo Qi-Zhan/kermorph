@@ -31,11 +31,26 @@ def run_one(args, task: str) -> dict:
     candidate = load_callable(args.candidate)
 
     with torch.no_grad():
-        expected = reference(*inputs)
-        actual = candidate(*inputs)
+        try:
+            expected = reference(*inputs)
+            actual = candidate(*inputs)
+            comparison = metrics.compare(actual, expected, args.dtype)
+        except Exception as exc:  # noqa: BLE001 - correctness sweeps should keep emitting JSON.
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+            return {
+                "status": "correctness_error",
+                "reason": str(exc),
+                "task": task,
+                "candidate": args.candidate,
+                "model": args.model,
+                "seq_len": args.seq_len,
+                "dtype": args.dtype,
+                "device": device,
+            }
 
-    comparison = metrics.compare(actual, expected, args.dtype)
     return {
+        "status": "ok" if bool(comparison.get("passed")) else "correctness_failed",
         "task": task,
         "candidate": args.candidate,
         "model": args.model,
@@ -71,7 +86,7 @@ def main() -> int:
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
-    return 0 if record["passed"] else 1
+    return 0 if record.get("status") == "ok" else 1
 
 
 if __name__ == "__main__":

@@ -398,7 +398,9 @@ def run_kernmorph_source(x, scale, factor, params):
     )
 
     assert "def _inner(x, scale, __km_scale_scale_factor, BLOCK: tl.constexpr):" in rendered
-    assert "_inner(x, scale, scale * factor, BLOCK)" in rendered
+    assert "def _outer(x, scale, factor, __km_scale_scale_factor, BLOCK: tl.constexpr):" in rendered
+    assert "_inner(x, scale, __km_scale_scale_factor, BLOCK)" in rendered
+    assert "_outer(x, scale, factor, scale * factor, BLOCK=4)" in rendered
 
 
 def test_render_candidate_artifact_uses_public_apply_entrypoint(tmp_path):
@@ -476,3 +478,171 @@ def run_kernmorph_source(q, k, v, params):
     assert "__kernmorph_result = attention(q, k, v, sm_scale, False)" in rendered
     assert "__kernmorph_result = __kernmorph_result.to(__kernmorph_output_dtype)" in rendered
     assert "repeat_interleave" not in rendered
+
+
+def test_render_candidate_artifact_does_not_expose_local_kernel_argument(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _inner(x, scale, BLOCK: tl.constexpr):
+    return x * scale
+
+
+@triton.jit
+def _outer(x, scale, BLOCK: tl.constexpr):
+    return _inner(x, scale, BLOCK)
+
+
+class _attention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, sm_scale, warp_specialize=True):
+        _outer(q, sm_scale, BLOCK=4)
+        return q
+
+
+attention = _attention.apply
+
+
+def run_kernmorph_source(q, k, v, params):
+    sm_scale = 1.0
+    _outer(q, sm_scale, BLOCK=4)
+    return q
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+
+    rendered = render_candidate_artifact_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_inner",
+                    arg_name="__km_scale",
+                    source_expr=ast.Name(id="sm_scale", ctx=ast.Load()),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _inner(x, scale, __km_scale, BLOCK: tl.constexpr):" in rendered
+    assert "_inner(x, scale, __km_scale, BLOCK)" in rendered
+    assert "_outer(q, sm_scale, sm_scale, BLOCK=4)" in rendered
+    assert "def generated_kernel(q, k, v, params):" in rendered
+    assert "def generated_kernel(q, k, v, params, sm_scale):" not in rendered
+
+
+def test_render_candidate_artifact_forwards_scalar_argument_through_apply_wrapper(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _inner(x):
+    return x
+
+
+@triton.jit
+def _kernel(x, BLOCK: tl.constexpr):
+    return _inner(x)
+
+
+class _attention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, sm_scale, warp_specialize=True):
+        _kernel(q, BLOCK=4)
+        return q
+
+
+attention = _attention.apply
+
+
+def run_kernmorph_source(q, params):
+    sm_scale = 1.0
+    return attention(q, sm_scale, False)
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    rendered = render_candidate_artifact_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_inner",
+                    arg_name="__km_scalar_params_mask_prefix_length",
+                    source_expr=ast.parse("params['mask']['prefix_length']", mode="eval").body,
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _inner(x, __km_scalar_params_mask_prefix_length):" in rendered
+    assert "def _kernel(x, __km_scalar_params_mask_prefix_length, BLOCK: tl.constexpr):" in rendered
+    assert "_kernel(q, __km_scalar_params_mask_prefix_length, BLOCK=4)" in rendered
+    assert "def forward(ctx, q, sm_scale, __km_scalar_params_mask_prefix_length, warp_specialize=True):" in rendered
+    assert "attention(q, sm_scale, params['mask']['prefix_length'])" in rendered
+
+
+def test_render_candidate_source_forwards_shape_scalar_to_launch_call(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _inner(x, q, BLOCK: tl.constexpr):
+    return x
+
+
+@triton.jit
+def _kernel(x, BLOCK: tl.constexpr):
+    q = x + 1
+    return _inner(x, q, BLOCK)
+
+
+def run_kernmorph_source(q, params):
+    seq_len = int(q.shape[2])
+    grid = (triton.cdiv(seq_len, 8),)
+    _kernel[grid](q, BLOCK=8)
+    return q
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            kernel_arguments=(
+                KernelArgument(
+                    kernel_name="_inner",
+                    arg_name="__km_scalar_seq_len",
+                    source_expr=ast.parse("int(q.shape[2])", mode="eval").body,
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "def _inner(x, q, __km_scalar_seq_len, BLOCK: tl.constexpr):" in rendered
+    assert "def _kernel(x, __km_scalar_seq_len, BLOCK: tl.constexpr):" in rendered
+    assert "_inner(x, q, __km_scalar_seq_len, BLOCK)" in rendered
+    assert "_kernel[grid](q, int(q.shape[2]), BLOCK=8)" in rendered

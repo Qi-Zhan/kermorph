@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast as py_ast
+import builtins
 import copy
 import hashlib
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ SourceNodeId: TypeAlias = str
 
 SOURCE_NODE_ID_ATTR = "_kernmorph_source_node_id"
 SOURCE_EXPR_ID_ATTR = "_kernmorph_source_expr_id"
+_BUILTIN_NAMES = set(dir(builtins))
 
 
 @dataclass(frozen=True)
@@ -137,12 +139,14 @@ class SourceValueSlot:
     consumer_node_id: SourceNodeId | None = None
     slot_node_id: SourceNodeId | None = None
     value_expr: py_ast.expr | None = None
+    placement: str = "after_producer"
     kernel_arguments: tuple["KernelArgument", ...] = ()
 
     def summary(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "producer_node_id": self.producer_node_id,
             "value_name": self.value_name,
+            "placement": self.placement,
         }
         if self.consumer_node_id is not None:
             result["consumer_node_id"] = self.consumer_node_id
@@ -364,6 +368,7 @@ def render_candidate_artifact_source(
         patched,
         entrypoint_name,
         function_name,
+        patch.kernel_arguments,
         artifact_adapters,
     )
     patched.body = [
@@ -615,7 +620,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         for argument in patch.kernel_arguments:
             self.kernel_arguments.setdefault(argument.kernel_name, []).append(argument)
         self.scope_stack: list[set[str]] = []
+        self.function_stack: list[str] = []
+        self.triton_function_names: set[str] = set()
         self.kernel_argument_insert_index: dict[str, int] = {}
+        self.call_keyword_insert_index: dict[str, int] = {}
+        self.inserted_kernel_argument_names: dict[str, set[str]] = {}
         self.drop_node_ids = {
             node_id
             for splice in patch.splices
@@ -639,6 +648,12 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 self.splices_after.setdefault(producer_id, []).append(splice)
 
     def visit_Module(self, node: py_ast.Module):
+        self.triton_function_names = {
+            name
+            for name, function in _top_level_functions(node).items()
+            if _is_triton_jit_function(function)
+        }
+        self.call_keyword_insert_index = _call_keyword_insert_indexes(node)
         self._prepare_function_argument_forwarding(node)
         node.body = self._visit_stmt_list(node.body)
         return node
@@ -652,9 +667,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
         self.scope_stack.append(scope_names)
+        self.function_stack.append(node.name)
         try:
             node.body = self._visit_stmt_list(node.body)
         finally:
+            self.function_stack.pop()
             self.scope_stack.pop()
         return node
 
@@ -667,9 +684,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
         self.scope_stack.append(scope_names)
+        self.function_stack.append(node.name)
         try:
             node.body = self._visit_stmt_list(node.body)
         finally:
+            self.function_stack.pop()
             self.scope_stack.pop()
         return node
 
@@ -688,14 +707,24 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             return node
         existing = {_unparse_fragment_node(arg) for arg in node.args}
         scope_names = self.scope_stack[-1] if self.scope_stack else set()
+        current_function = self.function_stack[-1] if self.function_stack else None
+        in_triton_function = current_function in self.triton_function_names
         insert_at = min(self.kernel_argument_insert_index.get(kernel_name, len(node.args)), len(node.args))
         for argument in self.kernel_arguments[kernel_name]:
-            if not _loaded_names(argument.source_expr) <= scope_names:
+            source_expr = argument.source_expr
+            if in_triton_function and argument.arg_name in scope_names:
+                source_expr = py_ast.Name(id=argument.arg_name, ctx=py_ast.Load())
+            elif not _loaded_names(source_expr) <= scope_names:
+                if argument.arg_name not in scope_names:
+                    continue
+                source_expr = py_ast.Name(id=argument.arg_name, ctx=py_ast.Load())
+            if not _loaded_names(source_expr) <= scope_names:
                 continue
-            rendered = _unparse_fragment_node(argument.source_expr)
-            if rendered in existing:
+            rendered = _unparse_fragment_node(source_expr)
+            was_inserted_formal = argument.arg_name in self.inserted_kernel_argument_names.get(kernel_name, set())
+            if rendered in existing and not was_inserted_formal:
                 continue
-            node.args.insert(insert_at, copy.deepcopy(argument.source_expr))
+            node.args.insert(insert_at, copy.deepcopy(source_expr))
             existing.add(rendered)
             insert_at += 1
         return node
@@ -748,23 +777,31 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if not arguments:
             return
         existing = {arg.arg for arg in node.args.args}
-        insert_at = _forwarded_arg_insert_index(node.args)
+        insert_at = min(
+            _forwarded_arg_insert_index(node.args),
+            self.call_keyword_insert_index.get(node.name, len(node.args.args)),
+        )
         self.kernel_argument_insert_index[node.name] = insert_at
         for argument in arguments:
             if argument.arg_name in existing:
                 continue
             node.args.args.insert(insert_at, py_ast.arg(arg=argument.arg_name))
+            self.inserted_kernel_argument_names.setdefault(node.name, set()).add(argument.arg_name)
             existing.add(argument.arg_name)
             insert_at += 1
 
     def _prepare_function_argument_forwarding(self, module_ast: py_ast.Module) -> None:
-        functions = _top_level_functions(module_ast)
+        functions = _module_functions_and_methods(module_ast)
         changed = True
         while changed:
             changed = False
             for function_name, function in functions.items():
+                scope_names = self._function_scope_names(function)
+                in_triton_function = function_name in self.triton_function_names
                 for callee_name in self._called_function_names(function):
                     for argument in self.kernel_arguments.get(callee_name, ()):
+                        if not in_triton_function and _loaded_names(argument.source_expr) <= scope_names:
+                            continue
                         changed = self._add_forwarded_argument(function_name, argument) or changed
 
     def _called_function_names(self, function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> set[str]:
@@ -789,7 +826,6 @@ class _SpliceRenderer(py_ast.NodeTransformer):
     def _function_scope_names(self, node: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> set[str]:
         scope_names = set(_positional_arg_names(node))
         scope_names.update(_assigned_names_in_statements(node.body))
-        scope_names.update(_loaded_names_in_nodes(list(node.body)))
         return scope_names
 
     def _instantiate_splices(self, splices: list[DeltaSplice] | tuple[DeltaSplice, ...], anchor: py_ast.stmt):
@@ -851,6 +887,7 @@ def _build_public_artifact_entrypoint(
     module_ast: py_ast.Module,
     entrypoint_name: str,
     function_name: str,
+    kernel_arguments: tuple[KernelArgument, ...],
     artifact_adapters: tuple[ArtifactAdapter, ...],
 ) -> py_ast.FunctionDef:
     functions = _top_level_functions(module_ast)
@@ -861,7 +898,14 @@ def _build_public_artifact_entrypoint(
     apply_entrypoint = _infer_apply_entrypoint(module_ast)
     if apply_entrypoint is None:
         raise NoPublicArtifactEntrypointError("no top-level Class.apply public callable found")
-    return _build_apply_wrapper(source_program, witness, apply_entrypoint, function_name, artifact_adapters)
+    return _build_apply_wrapper(
+        source_program,
+        witness,
+        apply_entrypoint,
+        function_name,
+        kernel_arguments,
+        artifact_adapters,
+    )
 
 
 def _infer_apply_entrypoint(module_ast: py_ast.Module) -> _ApplyEntrypoint | None:
@@ -911,6 +955,7 @@ def _build_apply_wrapper(
     witness: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
     apply_entrypoint: _ApplyEntrypoint,
     function_name: str,
+    kernel_arguments: tuple[KernelArgument, ...],
     artifact_adapters: tuple[ArtifactAdapter, ...],
 ) -> py_ast.FunctionDef:
     witness_arg_names = _positional_arg_names(witness)
@@ -923,11 +968,12 @@ def _build_apply_wrapper(
     launch_keywords = _first_launch_keywords(witness, set(source_program.kernels))
     call_args: list[py_ast.expr] = []
     for name in required_args:
-        if name not in witness_arg_names and name not in witness_assigned_names:
+        forwarded = _forwarded_public_argument_expr(kernel_arguments, name)
+        if name not in witness_arg_names and name not in witness_assigned_names and forwarded is None:
             raise UnsupportedArtifactEntrypointError(
                 f"cannot bind required public parameter {name!r} for {apply_entrypoint.public_name}"
             )
-        call_args.append(py_ast.Name(id=name, ctx=py_ast.Load()))
+        call_args.append(forwarded or py_ast.Name(id=name, ctx=py_ast.Load()))
 
     optional_values = _bound_optional_public_values(optional_args, public_defaults, launch_keywords)
     call_args.extend(optional_values)
@@ -973,14 +1019,34 @@ def _build_apply_wrapper(
             restore_dtype=bool(required_args),
         )
     )
+    original_entrypoint = source_program.functions.get(witness.name)
+    wrapper_args = (
+        copy.deepcopy(original_entrypoint.node.args)
+        if original_entrypoint is not None
+        else copy.deepcopy(witness.args)
+    )
     return py_ast.FunctionDef(
         name=function_name,
-        args=copy.deepcopy(witness.args),
+        args=wrapper_args,
         body=setup_statements,
         decorator_list=[],
         returns=None,
         type_comment=None,
     )
+
+
+def _forwarded_public_argument_expr(
+    kernel_arguments: tuple[KernelArgument, ...],
+    arg_name: str,
+) -> py_ast.expr | None:
+    matches = [
+        argument.source_expr
+        for argument in kernel_arguments
+        if argument.arg_name == arg_name
+    ]
+    if len(matches) != 1:
+        return None
+    return copy.deepcopy(matches[0])
 
 
 def _positional_arg_names(function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> list[str]:
@@ -1108,6 +1174,7 @@ def _loaded_names(node: py_ast.AST) -> set[str]:
         child.id
         for child in py_ast.walk(node)
         if isinstance(child, py_ast.Name) and isinstance(child.ctx, py_ast.Load)
+        and child.id not in _BUILTIN_NAMES
     }
 
 
@@ -1117,6 +1184,43 @@ def _top_level_functions(module_ast: py_ast.Module) -> dict[str, py_ast.Function
         for node in module_ast.body
         if isinstance(node, (py_ast.FunctionDef, py_ast.AsyncFunctionDef))
     }
+
+
+def _module_functions_and_methods(module_ast: py_ast.Module) -> dict[str, py_ast.FunctionDef | py_ast.AsyncFunctionDef]:
+    functions = dict(_top_level_functions(module_ast))
+    for node in module_ast.body:
+        if not isinstance(node, py_ast.ClassDef):
+            continue
+        for stmt in node.body:
+            if isinstance(stmt, (py_ast.FunctionDef, py_ast.AsyncFunctionDef)) and stmt.name not in functions:
+                functions[stmt.name] = stmt
+    return functions
+
+
+def _call_keyword_insert_indexes(module_ast: py_ast.Module) -> dict[str, int]:
+    functions = _module_functions_and_methods(module_ast)
+    arg_positions = {
+        name: {arg_name: index for index, arg_name in enumerate(_positional_arg_names(function))}
+        for name, function in functions.items()
+    }
+    result: dict[str, int] = {}
+    for node in py_ast.walk(module_ast):
+        if not isinstance(node, py_ast.Call):
+            continue
+        function_name = _launch_target_name(node.func) or _call_name(node.func)
+        if function_name is None or function_name not in arg_positions:
+            continue
+        positions = [
+            arg_positions[function_name][keyword.arg]
+            for keyword in node.keywords
+            if keyword.arg in arg_positions[function_name]
+        ]
+        if not positions:
+            continue
+        insert_at = min(positions)
+        current = result.get(function_name)
+        result[function_name] = insert_at if current is None else min(current, insert_at)
+    return result
 
 
 def _first_constexpr_arg_index(args: list[py_ast.arg]) -> int:

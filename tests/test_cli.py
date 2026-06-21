@@ -96,4 +96,4 @@ def test_cli_generates_causal_candidate(tmp_path, capsys):
     candidate_path = tmp_path / "generated" / "causal" / "candidate.py"
     candidate = candidate_path.read_text(encoding="utf-8")
     assert "def generated_kernel" in candidate
-    assert "_kernmorph_delta_0(qk, offs_m[:, None], start_n + offs_n[None, :])" in candidate
+    assert "_kernmorph_delta_0(qk, offs_m[:, None], start_n + offs_n[None, :], __km_scalar_seq_len)" in candidate

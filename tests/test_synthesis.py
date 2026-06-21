@@ -74,6 +74,19 @@ def generated_kernel(x, params):
     assert synthesis.verification["cases"][0]["label"] == "witness"
 
 
+def test_default_generator_emits_no_delta_candidate(tmp_path):
+    synthesis_inputs = _make_no_delta_task(tmp_path)
+
+    result = synthesize_candidate_for_task(synthesis_inputs)
+
+    assert result.status == "available"
+    assert result.candidate_source is not None
+    assert "def generated_kernel" in result.candidate_source
+    assert result.verification is not None
+    assert result.verification["status"] == "passed"
+    assert result.attempts[0]["candidate"]["metadata"]["strategy"] == "no_delta"
+
+
 def test_default_generator_uses_synthesis_patch_hook(tmp_path, monkeypatch):
     synthesis_inputs = _make_simple_task(tmp_path)
     seen = {}
@@ -527,6 +540,139 @@ def run_kernmorph_source(a, bias, params):
     )
 
 
+def test_output_tail_external_rank2_load_uses_dynamic_shape_stride(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(a, ids, out, BLOCK_N: tl.constexpr):
+    token = tl.program_id(0)
+    offs_n = tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    tl.store(out + token * BLOCK_N + offs_n, acc, mask=offs_n < BLOCK_N)
+
+
+def run_kernmorph_source(a, bias, ids, params):
+    out = torch.empty((16, 16), device=a.device, dtype=a.dtype)
+    _kernel[(16,)](a, ids, out, BLOCK_N=16)
+    return out
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    acc_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "acc"
+    )
+    offs_n_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "offs_n"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("acc", acc_id, "_kernel", (16,)),
+            _snapshot("offs_n", offs_n_id, "_kernel", (16,)),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(torch.empty(16, 16), torch.empty(4, 16), torch.empty(16, dtype=torch.int64), {}),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="matmul",
+                    source_node_id=acc_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "acc"},
+                )
+            ]
+        ),
+        delta_lowerings=(_output_tail_rank2_delta_lowering(),),
+    )
+
+    rendered_candidates = [
+        render_candidate_source(source_program, patch, function_name="generated_kernel")
+        for patch in enumerate_synthesis_patches(inputs, function_name="generated_kernel")
+    ]
+
+    assert any(
+        "__km_shape_bias_dim_1" in rendered
+        and "int(bias.shape[1])" in rendered
+        and "__km_shape_bias_dim_1 * tl.load(ids + token) + offs_n" in rendered
+        and "16 * tl.load(ids + token) + offs_n" not in rendered
+        for rendered in rendered_candidates
+    )
+
+
+def test_value_flow_option_can_materialize_and_rewrite_multiple_ssa_uses(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+def run_kernmorph_source(x, params):
+    y = x
+    a = y
+    b = y
+    return a + b
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    y_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "run_kernmorph_source" and info.kind == "assignment" and info.name == "y"
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=ValueCapture(), source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="anchor",
+                    source_node_id=y_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "y"},
+                )
+            ]
+        ),
+        delta_lowerings=(_add_one_delta_lowering(),),
+    )
+
+    patches = list(enumerate_synthesis_patches(inputs, function_name="generated_kernel"))
+    assert patches
+    assert patches[0].metadata["strategy"] == "delta_helper_compiler"
+    assert any(
+        len(patch.splices) > 1 and patch.metadata["strategy"] == "delta_helper_compiler"
+        for patch in patches
+    )
+
+    rendered = next(
+        render_candidate_source(source_program, patch, function_name="generated_kernel")
+        for patch in patches
+        if len(patch.splices) > 1
+    )
+    assert "__km_value_" in rendered
+    assert "a = __km_value_" in rendered
+    assert "b = __km_value_" in rendered
+
+
 def test_enumerate_patches_composes_independent_splices(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
@@ -770,6 +916,57 @@ def compare(actual, expected, dtype):
     return collect_synthesis_inputs_for_task(task_dir)
 
 
+def _make_no_delta_task(task_dir: Path) -> SynthesisInputs:
+    (task_dir / "source.py").write_text(
+        """
+def run_kernmorph_source(x, params):
+    y = x + 1
+    return y
+""",
+        encoding="utf-8",
+    )
+    (task_dir / "source_reference.py").write_text(
+        """
+def source_reference(x, params):
+    return x + 1
+""",
+        encoding="utf-8",
+    )
+    (task_dir / "reference.py").write_text(
+        """
+def reference(x, params):
+    return x + 1
+""",
+        encoding="utf-8",
+    )
+    (task_dir / "inputs.py").write_text(
+        """
+import torch
+
+
+def make_kernmorph_inputs(device="cpu", dtype="fp32", seed=0, **kwargs):
+    torch.manual_seed(seed)
+    return (torch.randn(4, device=device), {})
+""",
+        encoding="utf-8",
+    )
+    (task_dir / "metrics.py").write_text(
+        """
+import torch
+
+
+def compare(actual, expected, dtype):
+    diff = (actual - expected).abs()
+    return {
+        "passed": bool(torch.allclose(actual, expected)),
+        "max_abs_err": float(diff.max().item()),
+    }
+""",
+        encoding="utf-8",
+    )
+    return collect_synthesis_inputs_for_task(task_dir)
+
+
 def _causal_delta_lowering() -> DeltaLowering:
     return DeltaLowering(
         region=DeltaRegion(
@@ -850,6 +1047,30 @@ def _output_tail_delta_lowering() -> DeltaLowering:
     )
 
 
+def _output_tail_rank2_delta_lowering() -> DeltaLowering:
+    return DeltaLowering(
+        region=DeltaRegion(
+            kind="output",
+            source_anchor="matmul",
+            target_anchor="matmul",
+            source_consumer="output",
+            target_consumer="output",
+            target_output="add",
+            target_consumer_role="arg:0",
+            target_consumer_op="output",
+            target_nodes=("index", "add"),
+        ),
+        subgraph=SimpleNamespace(placeholders=("matmul", "tensor_args_1", "tensor_args_2"), output="add"),
+        placeholder_inputs=(
+            torch.empty(16, 16),
+            torch.empty(4, 16),
+            torch.empty(16, dtype=torch.int64),
+        ),
+        loop_body=_output_tail_rank2_loop_body(),
+        status="available",
+    )
+
+
 def _add_one_no_index_loop_body() -> InductorLoopBody:
     value = InductorExpr(
         "add",
@@ -864,6 +1085,41 @@ def _add_one_no_index_loop_body() -> InductorLoopBody:
         store_buffer="buf0",
         store_index=InductorExpr("constant", (0,)),
         store_value=value,
+    )
+
+
+def _output_tail_rank2_loop_body() -> InductorLoopBody:
+    bias_index = InductorExpr(
+        "add",
+        (
+            InductorExpr(
+                "mul",
+                (
+                    InductorExpr("constant", (16,)),
+                    InductorExpr("load", ("arg2_1", InductorExpr("index", ("p0",)))),
+                ),
+            ),
+            InductorExpr("index", ("p1",)),
+        ),
+    )
+    value = InductorExpr(
+        "add",
+        (
+            InductorExpr("load", ("arg0_1", InductorExpr("index", ("16*p0 + p1",)))),
+            InductorExpr("load", ("arg1_1", bias_index)),
+        ),
+    )
+    return InductorLoopBody(
+        var_ranges={"p0": "16", "p1": "16"},
+        index_defs={"index0": "16*p0 + p1", "index1": "p0", "index2": "16*indirect0 + p1"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("16*p0 + p1",)),
+        store_value=value,
+        input_buffers=(
+            InductorInputBuffer(buffer_name="arg0_1", graph_arg_index=0, shape=("16", "16")),
+            InductorInputBuffer(buffer_name="arg1_1", graph_arg_index=1, shape=("4", "16")),
+            InductorInputBuffer(buffer_name="arg2_1", graph_arg_index=2, shape=("16",)),
+        ),
     )
 
 

@@ -353,12 +353,13 @@ def matmul(a, b, activation=""):
 
 
 def run_kernmorph_source(a, b, bias, params):
+    output_dtype = a.dtype
     a = a.detach().contiguous()
     b = b.detach().contiguous()
     if a.dtype != torch.float16:
         a = a.to(torch.float16)
         b = b.to(torch.float16)
-    return matmul(a, b)
+    return matmul(a, b).to(output_dtype)
 
 
 # %%

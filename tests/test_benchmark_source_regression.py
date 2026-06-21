@@ -34,5 +34,5 @@ def test_benchmark_source_launches(task_name):
     b = inputs[1]
     assert torch.is_tensor(source)
     assert source.shape == (a.shape[0], b.shape[1])
-    assert source.dtype == torch.float16
+    assert source.dtype == a.dtype
     assert torch.isfinite(source).all()

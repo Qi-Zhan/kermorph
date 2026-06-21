@@ -46,12 +46,109 @@ class SourceKernelValueFlow:
     output_edge: SourceValueEdge
 
 
+@dataclass(frozen=True)
+class SourceSsaValue:
+    """One reaching-definition value version in a source function."""
+
+    value_id: str
+    function_name: str
+    name: str
+    producer_node_id: SourceNodeId
+    value_expr: py_ast.expr | None
+    value_expr_id: SourceNodeId | None
+    version: int
+
+
+@dataclass(frozen=True)
+class SourceSsaUse:
+    """One `Name` load connected to the exact SSA value it reads."""
+
+    function_name: str
+    name: str
+    definition: SourceSsaValue
+    use_node_id: SourceNodeId
+    consumer_node_id: SourceNodeId
+
+
+@dataclass(frozen=True)
+class SourceSsaExpression:
+    """One replaceable expression occurrence plus its reaching definitions."""
+
+    function_name: str
+    expr_node_id: SourceNodeId
+    statement_node_id: SourceNodeId
+    expr: py_ast.expr
+    dependencies: tuple[SourceSsaValue, ...]
+
+
+@dataclass(frozen=True)
+class _SsaFunctionGraph:
+    function_name: str
+    values: tuple[SourceSsaValue, ...]
+    uses: tuple[SourceSsaUse, ...]
+    expressions: tuple[SourceSsaExpression, ...]
+
+
 class SourceValueGraph:
-    """SSA-ish source value graph used to enumerate expression-level slots."""
+    """Source SSA/use-def graph used to enumerate value-flow slots."""
 
     def __init__(self, source_program: SourceProgram) -> None:
         self.source_program = source_program
         self._argument_values: dict[str, dict[str, tuple[SourceArgumentValue, ...]]] = {}
+        self._ssa_functions = {
+            name: _build_ssa_function_graph(name, function.node)
+            for name, function in source_program.functions.items()
+        }
+
+    def value_slots_for_source_node(self, source_node_id: SourceNodeId) -> Iterable[SourceValueSlot]:
+        """Return the SSA definition slot and all use-edge slots for one source node."""
+
+        graph = self._ssa_graph_for_source_node(source_node_id)
+        if graph is None:
+            return
+        values = [value for value in graph.values if value.producer_node_id == source_node_id]
+        for value in values:
+            yield self._slot_for_value(value)
+            for use in graph.uses:
+                if use.definition.value_id != value.value_id:
+                    continue
+                yield SourceValueSlot(
+                    producer_node_id=value.producer_node_id,
+                    consumer_node_id=use.consumer_node_id,
+                    slot_node_id=use.use_node_id,
+                    value_name=value.name,
+                    value_expr=py_ast.Name(id=value.name, ctx=py_ast.Load()),
+                    placement="before_consumer",
+                )
+
+    def assignment_slots_for_function(self, function_name: str) -> Iterable[SourceValueSlot]:
+        graph = self._ssa_functions.get(function_name)
+        if graph is None:
+            return
+        for value in graph.values:
+            if value.producer_node_id not in self.source_program.source_map:
+                continue
+            source_info = self.source_program.source_map[value.producer_node_id]
+            if source_info.kind != "assignment":
+                continue
+            yield self._slot_for_value(value)
+
+    def ssa_graph_for_function(self, function_name: str) -> _SsaFunctionGraph | None:
+        return self._ssa_functions.get(function_name)
+
+    def _slot_for_value(self, value: SourceSsaValue) -> SourceValueSlot:
+        return SourceValueSlot(
+            producer_node_id=value.producer_node_id,
+            value_name=value.name,
+            value_expr=py_ast.Name(id=value.name, ctx=py_ast.Load()),
+            placement="after_producer",
+        )
+
+    def _ssa_graph_for_source_node(self, source_node_id: SourceNodeId) -> _SsaFunctionGraph | None:
+        source_info = self.source_program.source_map.get(source_node_id)
+        if source_info is None:
+            return None
+        return self._ssa_functions.get(source_info.function_name)
 
     def replacement_input_slots(
         self,
@@ -126,33 +223,24 @@ class SourceValueGraph:
         self,
         function_name: str,
     ) -> Iterable[SourceValueSlot]:
-        function = self.source_program.functions.get(function_name)
-        if function is None:
+        graph = self._ssa_functions.get(function_name)
+        if graph is None:
             return
 
         argument_values = self.argument_values_for_function(function_name)
-        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
-        for stmt in _statements_in_execution_order(function.node.body):
-            stmt_id = get_source_node_id(stmt)
-            if stmt_id is None:
-                continue
-            available_names = set(_in_scope_names(self.source_program, stmt_id))
-            for expr in _replaceable_exprs_in_statement(stmt):
-                slot_node_id = get_source_expr_id(expr) or get_source_node_id(expr)
-                if slot_node_id is None:
-                    continue
-                used = _used_names(expr)
-                if not used <= available_names:
-                    continue
-                for slot in self._make_expression_slots(
-                    stmt_id,
-                    slot_node_id,
-                    expr,
-                    argument_values,
-                    function_name,
-                    seen,
-                ):
-                    yield slot
+        seen: set[tuple[SourceNodeId | None, str, tuple[tuple[str, str], ...]]] = set()
+        for expression in graph.expressions:
+            producer_node_id = self._expression_runtime_node_id(expression)
+            for slot in self._make_expression_slots(
+                producer_node_id,
+                expression.statement_node_id,
+                expression.expr_node_id,
+                expression.expr,
+                argument_values,
+                function_name,
+                seen,
+            ):
+                yield slot
 
     def kernel_loop_value_flows(self) -> Iterable[SourceKernelValueFlow]:
         """Enumerate source-kernel loop value-flow sites without target-specific patterns."""
@@ -271,6 +359,7 @@ class SourceValueGraph:
     def _make_expression_slots(
         self,
         producer_node_id: SourceNodeId,
+        consumer_node_id: SourceNodeId,
         slot_node_id: SourceNodeId,
         expr: py_ast.expr,
         argument_values: dict[str, tuple[SourceArgumentValue, ...]],
@@ -294,9 +383,11 @@ class SourceValueGraph:
             seen.add(key)
             return SourceValueSlot(
                 producer_node_id=producer_node_id,
+                consumer_node_id=consumer_node_id,
                 value_name=_unparse_expr(value_expr),
                 slot_node_id=slot_node_id,
                 value_expr=copy.deepcopy(value_expr),
+                placement="replace_expr",
                 kernel_arguments=kernel_arguments,
             )
 
@@ -311,6 +402,15 @@ class SourceValueGraph:
             slot = make_slot(alias_expr, kernel_arguments)
             if slot is not None:
                 yield slot
+
+    def _expression_runtime_node_id(self, expression: SourceSsaExpression) -> SourceNodeId:
+        if not expression.dependencies:
+            return expression.statement_node_id
+        for dependency in expression.dependencies:
+            source_info = self.source_program.source_map.get(dependency.producer_node_id)
+            if source_info is not None and source_info.kind == "assignment":
+                return dependency.producer_node_id
+        return expression.statement_node_id
 
     def _kernel_loop_value_flows(
         self,
@@ -403,6 +503,215 @@ class SourceValueGraph:
 
 def build_source_value_graph(source_program: SourceProgram) -> SourceValueGraph:
     return SourceValueGraph(source_program)
+
+
+def _build_ssa_function_graph(
+    function_name: str,
+    function: py_ast.FunctionDef | py_ast.AsyncFunctionDef,
+) -> _SsaFunctionGraph:
+    builder = _SsaBuilder(function_name, function)
+    return builder.build()
+
+
+class _SsaBuilder:
+    def __init__(self, function_name: str, function: py_ast.FunctionDef | py_ast.AsyncFunctionDef) -> None:
+        self.function_name = function_name
+        self.function = function
+        self.values: list[SourceSsaValue] = []
+        self.uses: list[SourceSsaUse] = []
+        self.expressions: list[SourceSsaExpression] = []
+        self.versions: dict[str, int] = {}
+
+    def build(self) -> _SsaFunctionGraph:
+        env: dict[str, SourceSsaValue] = {}
+        function_id = get_source_node_id(self.function) or f"function:{self.function_name}"
+        for arg in self.function.args.args:
+            env[arg.arg] = self._define_value(
+                arg.arg,
+                function_id,
+                py_ast.Name(id=arg.arg, ctx=py_ast.Load()),
+                None,
+            )
+        self._visit_statement_list(self.function.body, env)
+        return _SsaFunctionGraph(
+            function_name=self.function_name,
+            values=tuple(self.values),
+            uses=tuple(self.uses),
+            expressions=tuple(self.expressions),
+        )
+
+    def _visit_statement_list(self, statements: list[py_ast.stmt], env: dict[str, SourceSsaValue]) -> None:
+        for stmt in statements:
+            self._visit_statement(stmt, env)
+
+    def _visit_statement(self, stmt: py_ast.stmt, env: dict[str, SourceSsaValue]) -> None:
+        statement_id = get_source_node_id(stmt)
+        if statement_id is None:
+            return
+
+        self._record_statement_expressions(stmt, statement_id, env)
+        self._record_statement_uses(stmt, statement_id, env)
+
+        if isinstance(stmt, py_ast.Assign):
+            self._define_assignment_targets(stmt.targets, stmt.value, statement_id, env)
+            return
+
+        if isinstance(stmt, py_ast.AnnAssign):
+            if stmt.value is not None:
+                self._define_assignment_targets((stmt.target,), stmt.value, statement_id, env)
+            return
+
+        if isinstance(stmt, py_ast.AugAssign):
+            for name in _target_names(stmt.target):
+                value_expr = py_ast.BinOp(
+                    left=py_ast.Name(id=name, ctx=py_ast.Load()),
+                    op=copy.deepcopy(stmt.op),
+                    right=copy.deepcopy(stmt.value),
+                )
+                env[name] = self._define_value(name, statement_id, value_expr, get_source_expr_id(stmt.value))
+            return
+
+        if isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+            loop_env = dict(env)
+            for name in _target_names(stmt.target):
+                loop_env[name] = self._define_value(
+                    name,
+                    statement_id,
+                    py_ast.Name(id=name, ctx=py_ast.Load()),
+                    get_source_expr_id(stmt.target),
+                )
+            self._visit_statement_list(stmt.body, loop_env)
+            self._visit_statement_list(stmt.orelse, dict(env))
+            for name in _assigned_names_in_block(stmt.body):
+                if name in loop_env:
+                    env[name] = loop_env[name]
+            return
+
+        if isinstance(stmt, (py_ast.While, py_ast.If)):
+            self._visit_statement_list(stmt.body, dict(env))
+            self._visit_statement_list(stmt.orelse, dict(env))
+            return
+
+        if isinstance(stmt, (py_ast.With, py_ast.AsyncWith)):
+            self._visit_statement_list(stmt.body, env)
+            return
+
+        if isinstance(stmt, py_ast.Try):
+            self._visit_statement_list(stmt.body, dict(env))
+            self._visit_statement_list(stmt.orelse, dict(env))
+            self._visit_statement_list(stmt.finalbody, dict(env))
+            for handler in stmt.handlers:
+                self._visit_statement_list(handler.body, dict(env))
+
+    def _define_assignment_targets(
+        self,
+        targets: Iterable[py_ast.expr],
+        value_expr: py_ast.expr,
+        statement_id: SourceNodeId,
+        env: dict[str, SourceSsaValue],
+    ) -> None:
+        value_expr_id = get_source_expr_id(value_expr)
+        for target in targets:
+            for name in _target_names(target):
+                env[name] = self._define_value(name, statement_id, value_expr, value_expr_id)
+
+    def _define_value(
+        self,
+        name: str,
+        producer_node_id: SourceNodeId,
+        value_expr: py_ast.expr | None,
+        value_expr_id: SourceNodeId | None,
+    ) -> SourceSsaValue:
+        version = self.versions.get(name, 0)
+        self.versions[name] = version + 1
+        value = SourceSsaValue(
+            value_id=f"{producer_node_id}::{name}#{version}",
+            function_name=self.function_name,
+            name=name,
+            producer_node_id=producer_node_id,
+            value_expr=copy.deepcopy(value_expr) if value_expr is not None else None,
+            value_expr_id=value_expr_id,
+            version=version,
+        )
+        self.values.append(value)
+        return value
+
+    def _record_statement_expressions(
+        self,
+        stmt: py_ast.stmt,
+        statement_id: SourceNodeId,
+        env: dict[str, SourceSsaValue],
+    ) -> None:
+        for expr in _replaceable_exprs_in_statement(stmt):
+            expr_id = get_source_expr_id(expr) or get_source_node_id(expr)
+            if expr_id is None:
+                continue
+            dependencies = tuple(_unique_ssa_values(self._dependencies_for_expr(expr, env)))
+            self.expressions.append(
+                SourceSsaExpression(
+                    function_name=self.function_name,
+                    expr_node_id=expr_id,
+                    statement_node_id=statement_id,
+                    expr=copy.deepcopy(expr),
+                    dependencies=dependencies,
+                )
+            )
+
+    def _record_statement_uses(
+        self,
+        stmt: py_ast.stmt,
+        statement_id: SourceNodeId,
+        env: dict[str, SourceSsaValue],
+    ) -> None:
+        for expr in _value_exprs_in_statement(stmt):
+            for node in py_ast.walk(expr):
+                if not isinstance(node, py_ast.Name) or not isinstance(node.ctx, py_ast.Load):
+                    continue
+                definition = env.get(node.id)
+                if definition is None:
+                    continue
+                use_node_id = get_source_expr_id(node)
+                if use_node_id is None:
+                    continue
+                self.uses.append(
+                    SourceSsaUse(
+                        function_name=self.function_name,
+                        name=node.id,
+                        definition=definition,
+                        use_node_id=use_node_id,
+                        consumer_node_id=statement_id,
+                    )
+                )
+
+    def _dependencies_for_expr(
+        self,
+        expr: py_ast.expr,
+        env: dict[str, SourceSsaValue],
+    ) -> Iterable[SourceSsaValue]:
+        for node in py_ast.walk(expr):
+            if not isinstance(node, py_ast.Name) or not isinstance(node.ctx, py_ast.Load):
+                continue
+            definition = env.get(node.id)
+            if definition is not None:
+                yield definition
+
+
+def _unique_ssa_values(values: Iterable[SourceSsaValue]) -> Iterable[SourceSsaValue]:
+    seen: set[str] = set()
+    for value in values:
+        if value.value_id in seen:
+            continue
+        seen.add(value.value_id)
+        yield value
+
+
+def _assigned_names_in_block(statements: list[py_ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for stmt in statements:
+        names.update(_assigned_names(stmt))
+        for body in _nested_statement_lists(stmt):
+            names.update(_assigned_names_in_block(body))
+    return names
 
 
 def _source_call_arg_edge(
