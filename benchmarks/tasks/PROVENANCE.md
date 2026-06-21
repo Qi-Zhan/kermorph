@@ -48,7 +48,6 @@ Tasks using this source lineage:
 
 | Task | Source basis | Variant role |
 | --- | --- | --- |
-| `baseline` | Triton fused attention tutorial | Dense bidirectional attention baseline. |
 | `causal` | Triton fused attention tutorial | Standard causal target semantics. |
 | `prefix_lm` | Triton fused attention tutorial | PrefixLM target semantics. |
 | `causal_blockwise_mask` | Triton fused attention tutorial | Block-restricted causal target semantics. |

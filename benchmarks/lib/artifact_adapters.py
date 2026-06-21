@@ -7,7 +7,6 @@ from kernmorph.artifacts import ArtifactAdapter, ArtifactWrapperContext
 
 
 ATTENTION_ARTIFACT_TASKS = {
-    "baseline",
     "causal",
     "prefix_lm",
     "causal_blockwise_mask",

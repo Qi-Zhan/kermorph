@@ -4332,9 +4332,6 @@ def _slot_shape_is_compatible(
             continue
         if len(snapshot.shape) > len(buffer_shape):
             return False
-        suffix_shape = tuple(buffer_shape[-len(snapshot.shape) :])
-        if any(tile_dim > full_dim for tile_dim, full_dim in zip(snapshot.shape, suffix_shape, strict=True)):
-            return False
     return True
 
 

@@ -20,7 +20,7 @@ def test_run_all_reports_missing_default_candidate(tmp_path):
             "--mode",
             "correctness",
             "--tasks",
-            "baseline",
+            "causal",
             "--models",
             "llama2_7b",
             "--seq-lens",
@@ -43,9 +43,9 @@ def test_run_all_reports_missing_default_candidate(tmp_path):
     assert result.returncode == 0
     record = json.loads(result.stdout)
     assert record["status"] == "missing"
-    assert record["task"] == "baseline"
-    assert record["candidate"] == f"{candidate_root / 'baseline' / 'candidate.py'}:generated_kernel"
-    assert record["candidate_path"] == str(candidate_root / "baseline" / "candidate.py")
+    assert record["task"] == "causal"
+    assert record["candidate"] == f"{candidate_root / 'causal' / 'candidate.py'}:generated_kernel"
+    assert record["candidate_path"] == str(candidate_root / "causal" / "candidate.py")
     assert output.read_text(encoding="utf-8").strip() == result.stdout.strip()
 
 
@@ -104,7 +104,7 @@ def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
             "--mode",
             "benchmark",
             "--tasks",
-            "baseline",
+            "causal",
             "--models",
             "llama2_7b",
             "--seq-lens",
@@ -127,8 +127,8 @@ def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
     assert result.returncode == 0
     records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
     assert [record["seq_len"] for record in records] == [1024, 2048, 4096, 8192]
-    assert {record["status"] for record in records} == {"skipped"}
-    assert {record["reason"] for record in records} == {"task does not report speedup"}
+    assert {record["status"] for record in records} == {"missing"}
+    assert {record["reason"] for record in records} == {"missing generated candidate"}
 
 
 def test_load_callable_accepts_candidate_file_path(tmp_path):

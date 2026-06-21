@@ -108,7 +108,7 @@ def test_benchmark_skips_tasks_without_speedup(monkeypatch):
 
     monkeypatch.setattr(run_benchmark, "require_torch", fail_require_torch)
 
-    result = run_benchmark.run_one(args, "baseline")
+    result = run_benchmark.run_one(args, "toy_no_speedup")
 
     assert result["status"] == "skipped"
     assert result["reason"] == "task does not report speedup"
