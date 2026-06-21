@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib.util
 import linecache
+import math
 import sys
 import tempfile
 from collections.abc import Iterable
@@ -165,6 +166,8 @@ _COMPOSE_MAX_PATCHES = 128
 _COMPOSE_BEAM_SIZE = 256
 _MULTI_USE_FLOW_MAX_REWRITES = 4
 _MIN_ARTIFACT_VERIFY_FREE_BYTES = 12 * 1024 * 1024 * 1024
+_SOURCE_DELTA_SCALE_SYMBOL = "source_delta_scale"
+_SOURCE_DELTA_SCALE_FACTORS = (1.44269504, 1.0)
 
 
 @dataclass(frozen=True)
@@ -727,7 +730,9 @@ def _collect_splice_groups(
             emitted_target_outputs.add(lowering.region.target_output)
             continue
         try:
-            computation = compile_loop_body_delta(lowering.loop_body, inputs.scalar_env)
+            computation = _with_source_delta_scale(
+                compile_loop_body_delta(lowering.loop_body, inputs.scalar_env)
+            )
             helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
             helper_function = _compile_delta_helper_function(helper_name, computation)
         except UnsupportedDeltaSemanticsError as exc:
@@ -828,6 +833,57 @@ def _collect_splice_groups(
             + (branch_failures[0] if branch_failures else "no source binding candidates for compiled delta")
         )
     return groups, failures
+
+
+def _with_source_delta_scale(computation: DeltaComputation) -> DeltaComputation:
+    scaled_value, changed = _scale_additive_delta_terms(computation.value)
+    if not changed:
+        return computation
+    return DeltaComputation(
+        store_buffer=computation.store_buffer,
+        store_index=computation.store_index,
+        value=scaled_value,
+    )
+
+
+def _scale_additive_delta_terms(value: DeltaExpr | object) -> tuple[DeltaExpr | object, bool]:
+    if not isinstance(value, DeltaExpr):
+        return value, False
+
+    if value.op == "add" and len(value.args) == 2:
+        lhs, rhs = value.args
+        lhs_is_load = _is_delta_load(lhs)
+        rhs_is_load = _is_delta_load(rhs)
+        if lhs_is_load != rhs_is_load:
+            load = lhs if lhs_is_load else rhs
+            delta = rhs if lhs_is_load else lhs
+            return DeltaExpr(
+                "add",
+                (
+                    load,
+                    DeltaExpr(
+                        "mul",
+                        (
+                            delta,
+                            DeltaExpr("scalar", (_SOURCE_DELTA_SCALE_SYMBOL,)),
+                        ),
+                    ),
+                ),
+            ), True
+
+    changed = False
+    args: list[object] = []
+    for arg in value.args:
+        scaled_arg, arg_changed = _scale_additive_delta_terms(arg)
+        changed = changed or arg_changed
+        args.append(scaled_arg)
+    if not changed:
+        return value, False
+    return DeltaExpr(value.op, tuple(args)), True
+
+
+def _is_delta_load(value: object) -> bool:
+    return isinstance(value, DeltaExpr) and value.op == "load"
 
 
 def _single_splice_options(splices: Iterable[DeltaSplice]) -> Iterable[_SpliceOption]:
@@ -1115,6 +1171,9 @@ def _scalar_bindings_for_kernel(
     bindings: dict[str, ast.expr] = {}
     arguments: list[KernelArgument] = []
     for symbol in sorted(_collect_scalar_symbols(computation.value)):
+        if symbol == _SOURCE_DELTA_SCALE_SYMBOL:
+            bindings[_scalar_placeholder(symbol)] = ast.Constant(value=1.0)
+            continue
         binding = inputs.scalar_env.binding(symbol)
         if binding is None:
             raise UnsupportedSynthesisError(f"delta scalar {symbol!r} has no host binding")
@@ -1187,21 +1246,30 @@ def _enumerate_delta_splice_options(
                     slot,
                     index_bindings,
                 )
-                bindings = {**load_bindings, **index_bindings}
                 yielded = True
                 slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
-                simple_splice = _build_delta_splice(inputs, computation, lowering, helper_name, slot_with_args, bindings)
-                yield _SpliceOption((simple_splice,))
-                yield from _multi_use_value_flow_options_for_slot(
-                    inputs,
-                    source_values,
-                    computation,
-                    lowering,
-                    helper_name,
-                    slot_with_args,
-                    bindings,
-                    lowering_index,
-                )
+                bindings = {**load_bindings, **index_bindings}
+                for scale_bindings in _source_delta_scale_binding_options(inputs, slot_with_args, computation):
+                    scaled_bindings = {**bindings, **scale_bindings}
+                    simple_splice = _build_delta_splice(
+                        inputs,
+                        computation,
+                        lowering,
+                        helper_name,
+                        slot_with_args,
+                        scaled_bindings,
+                    )
+                    yield _SpliceOption((simple_splice,))
+                    yield from _multi_use_value_flow_options_for_slot(
+                        inputs,
+                        source_values,
+                        computation,
+                        lowering,
+                        helper_name,
+                        slot_with_args,
+                        scaled_bindings,
+                        lowering_index,
+                    )
         except UnsupportedSynthesisError as exc:
             failures.append(f"{slot.value_name}@{slot.producer_node_id}: {exc}")
             continue
@@ -1252,6 +1320,50 @@ def _multi_use_value_flow_options_for_slot(
         for rewrite_slot in rewrite_slots
     )
     yield _SpliceOption((temp_splice, *rewrites))
+
+
+def _source_delta_scale_binding_options(
+    inputs: SynthesisInputs,
+    slot: SourceValueSlot,
+    computation: DeltaComputation,
+) -> tuple[dict[str, ast.expr], ...]:
+    if _SOURCE_DELTA_SCALE_SYMBOL not in _collect_scalar_symbols(computation.value):
+        return ({},)
+
+    placeholder = _scalar_placeholder(_SOURCE_DELTA_SCALE_SYMBOL)
+    options: list[dict[str, ast.expr]] = [{}]
+    seen = {ast.dump(ast.Constant(value=1.0), include_attributes=False)}
+    for scalar_name in _source_float_scalar_names(inputs, slot):
+        for factor in _SOURCE_DELTA_SCALE_FACTORS:
+            expr = ast.BinOp(
+                left=ast.Constant(value=factor),
+                op=ast.Div(),
+                right=ast.Name(id=scalar_name, ctx=ast.Load()),
+            )
+            key = ast.dump(expr, include_attributes=False)
+            if key in seen:
+                continue
+            seen.add(key)
+            options.append({placeholder: expr})
+    return tuple(options)
+
+
+def _source_float_scalar_names(inputs: SynthesisInputs, slot: SourceValueSlot) -> tuple[str, ...]:
+    snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
+    if snapshot is None:
+        return ()
+    scope_node_id = slot.consumer_node_id or slot.producer_node_id
+    in_scope = set(_in_scope_names(inputs.source_program, scope_node_id))
+    names: list[str] = []
+    for name, value in snapshot.loop_vars.items():
+        if name not in in_scope or name in names:
+            continue
+        if not isinstance(value, float):
+            continue
+        if not math.isfinite(value) or value == 0.0:
+            continue
+        names.append(name)
+    return tuple(names)
 
 
 def _expression_slot_index(
@@ -1310,16 +1422,18 @@ def _enumerate_expression_delta_splices(
                         slot,
                         index_bindings,
                     )
-                    bindings = {**load_bindings, **index_bindings}
                     yielded = True
-                    yield _build_expression_delta_splice(
-                        inputs,
-                        computation,
-                        lowering,
-                        helper_name,
-                        _slot_with_kernel_arguments(slot, load_kernel_arguments),
-                        bindings,
-                    )
+                    slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
+                    bindings = {**load_bindings, **index_bindings}
+                    for scale_bindings in _source_delta_scale_binding_options(inputs, slot_with_args, computation):
+                        yield _build_expression_delta_splice(
+                            inputs,
+                            computation,
+                            lowering,
+                            helper_name,
+                            slot_with_args,
+                            {**bindings, **scale_bindings},
+                        )
             except UnsupportedSynthesisError as exc:
                 failures.append(f"{slot.value_name}@{slot.slot_node_id}: {exc}")
                 continue
@@ -1397,14 +1511,16 @@ def _enumerate_replacement_delta_splices(
                         index_bindings,
                     )
                     site = _replacement_site_with_kernel_arguments(site, load_kernel_arguments)
-                    yield _build_replacement_delta_splice(
-                        inputs,
-                        computation,
-                        lowering,
-                        helper_name,
-                        site,
-                        {**load_bindings, **index_bindings},
-                    )
+                    bindings = {**load_bindings, **index_bindings}
+                    for scale_bindings in _source_delta_scale_binding_options(inputs, site.input_slot, computation):
+                        yield _build_replacement_delta_splice(
+                            inputs,
+                            computation,
+                            lowering,
+                            helper_name,
+                            site,
+                            {**bindings, **scale_bindings},
+                        )
         except UnsupportedSynthesisError:
             continue
 
@@ -1446,14 +1562,16 @@ def _enumerate_output_tail_delta_splices(
                     )
                     site = _output_tail_site_with_kernel_arguments(site, load_kernel_arguments)
                     yielded = True
-                    yield _build_output_tail_delta_splice(
-                        inputs,
-                        computation,
-                        lowering,
-                        helper_name,
-                        site,
-                        {**load_bindings, **index_bindings},
-                    )
+                    bindings = {**load_bindings, **index_bindings}
+                    for scale_bindings in _source_delta_scale_binding_options(inputs, site.input_slot, computation):
+                        yield _build_output_tail_delta_splice(
+                            inputs,
+                            computation,
+                            lowering,
+                            helper_name,
+                            site,
+                            {**bindings, **scale_bindings},
+                        )
             except UnsupportedSynthesisError as exc:
                 failures.append(str(exc))
     if not saw_slot:
