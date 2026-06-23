@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from benchmarks.lib.baselines import baseline_candidate_root
 from benchmarks.lib.config import list_tasks, load_models, load_shape_config, load_task_spec, resolve_items
 
 
@@ -121,12 +122,12 @@ def main() -> int:
     parser.add_argument(
         "--candidate",
         default=None,
-        help="Generated implementation callable path: module:function. If omitted, use generated/kernmorph/<task>/candidate.py.",
+        help="Generated implementation callable path: module:function. If omitted, use baselines/kernmorph/candidates/<task>/candidate.py.",
     )
     parser.add_argument(
         "--candidate-root",
         type=Path,
-        default=ROOT / "generated" / "kernmorph",
+        default=baseline_candidate_root("kernmorph"),
         help="Root containing <task>/candidate.py files when --candidate is omitted.",
     )
     parser.add_argument("--device", default="auto")

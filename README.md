@@ -96,6 +96,108 @@ uv run python benchmarks/runners/run_benchmark.py \
 
 Use `run_all.py` to sweep the paper-style model and sequence-length grid.
 
+## Baselines
+
+Use `run_baselines.py` to benchmark multiple paper baselines for one
+task/configuration:
+
+```bash
+uv run python benchmarks/runners/run_baselines.py \
+  --task causal \
+  --baselines pytorch_eager torch_compile flex_attention qimeng_attention vanilla_llm kernmorph \
+  --model llama2_7b \
+  --seq-len 1024 \
+  --dtype bf16 \
+  --output results/baselines_a100.jsonl
+```
+
+Use `run_baseline_sweep.py` for paper-style sweeps:
+
+```bash
+uv run python benchmarks/runners/run_baseline_sweep.py \
+  --tasks causal prefix_lm \
+  --models all \
+  --seq-lens all \
+  --baselines pytorch_eager torch_compile flex_attention qimeng_attention vanilla_llm kernmorph \
+  --dtype bf16 \
+  --output results/baselines_a100.jsonl \
+  --table-output results/baselines_a100.md
+```
+
+After a sweep, summarize the JSONL into one row per baseline:
+
+```bash
+uv run python benchmarks/runners/summarize_baselines.py \
+  --input results/baselines_a100.jsonl \
+  --markdown-output results/baselines_summary.md \
+  --json-output results/baselines_summary.json
+```
+
+The summary includes status counts, pass rate, LLM `pass@1/5/10` derived from
+candidate attempts, sample-level pass rate, latency, and speedup aggregates.
+
+LLM-backed baselines are file-based and split generation artifacts from testing
+artifacts. For each baseline, store prompts under `prompts/`, raw LLM outputs and
+metadata under `generation_results/`, and runnable code under `candidates/`.
+For example, `vanilla_llm` candidates live under
+`baselines/vanilla_llm/candidates/<provider>/<task>/candidate_XX.py`. The runner
+only loads `candidates/`; it never calls an LLM. It checks all available samples
+up to `--best-of-k` and reports the fastest correct one.
+
+The prompt template lives at `baselines/vanilla_llm/PROMPT.md`; render a task
+prompt with:
+
+```bash
+uv run python benchmarks/runners/render_vanilla_llm_prompt.py \
+  --task prefix_lm \
+  --provider gpt5 \
+  --sample 0
+```
+
+For best-of-k generation, render multiple prompt files at once:
+
+```bash
+uv run python benchmarks/runners/render_vanilla_llm_prompt.py \
+  --tasks causal prefix_lm \
+  --provider gpt5 \
+  --samples 10
+```
+
+The command writes to
+`baselines/vanilla_llm/prompts/<provider>/<task>/prompt_XX.txt` by default.
+After saving an LLM response under `generation_results/`, materialize the
+runnable candidate without rerunning generation:
+
+```bash
+uv run python benchmarks/runners/materialize_llm_candidate.py \
+  --baseline vanilla_llm \
+  --task prefix_lm \
+  --provider gpt5 \
+  --sample 0
+```
+
+To materialize every saved sample for a task:
+
+```bash
+uv run python benchmarks/runners/materialize_llm_candidate.py \
+  --baseline vanilla_llm \
+  --task prefix_lm \
+  --provider gpt5 \
+  --all
+```
+
+The command reads
+`baselines/vanilla_llm/generation_results/<provider>/<task>/sample_XX.{json,txt}`
+and writes
+`baselines/vanilla_llm/candidates/<provider>/<task>/candidate_XX.py` by default.
+
+`flex_attention`, `expert`, and `kernmorph` use task-local candidate files under
+their respective `candidates/` roots when available; otherwise the runner records
+`missing` or `unsupported` instead of failing the sweep.
+FlexAttention adapters are provided for the softmax-attention variants under
+`baselines/flex_attention/candidates/<task>/candidate.py`; ReLU, sigmoid, and
+composite normalizer variants are recorded as unsupported for this baseline.
+
 ## Task Families
 
 The initial task set includes the FlashAttention variants plus non-attention
@@ -151,13 +253,15 @@ splices that are rendered through the parsed `SourceProgram`. A
 successful generate prints the candidate path:
 
 ```bash
-uv run python -m kernmorph.cli --task causal --output-dir generated/kernmorph
-# output /.../generated/kernmorph/causal/candidate.py
+uv run python -m kernmorph.cli --task causal
+# output /.../baselines/kernmorph/candidates/causal/candidate.py
 ```
 
 If synthesis has not produced a valid candidate, the command exits nonzero and
 does not write a placeholder. Use `--summary-only` to inspect collected
-evidence, or `--json-output result.json` to write the full pipeline record.
+evidence. By default, the full generation record is written under
+`baselines/kernmorph/generation_results/<task>/result.json`; use
+`--json-output` to override it.
 
 Each task's `inputs.py` exposes `make_kernmorph_inputs(...)` for this export
 path, so FX sampling stays inside method inputs rather than consulting

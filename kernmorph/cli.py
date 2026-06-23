@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from benchmarks.lib.baselines import baseline_candidate_root, baseline_generation_result_root
 from benchmarks.lib.config import TASK_ROOT
 from kernmorph.pipeline import KernMorph, SynthesisUnavailableError
 from kernmorph.tasks import resolve_task_dir
@@ -15,6 +16,7 @@ from kernmorph.tasks import resolve_task_dir
 
 def generate(args) -> int:
     task_dir = resolve_task_dir(args.task, args.tasks_root)
+    json_output = args.json_output or _default_json_output(args.output_dir, task_dir.name)
     method = KernMorph()
     if args.summary_only:
         _write_evidence_summary(method, task_dir, args, default_print=True)
@@ -30,7 +32,7 @@ def generate(args) -> int:
             force=args.force,
         )
     except FileExistsError as exc:
-        _write_json_output(args.json_output, {"status": "error", "reason": str(exc)})
+        _write_json_output(json_output, {"status": "error", "reason": str(exc)})
         print(f"error: {exc}", file=sys.stderr)
         print("hint: pass --force to overwrite, or use --summary-only to inspect evidence.", file=sys.stderr)
         return 2
@@ -39,7 +41,7 @@ def generate(args) -> int:
         error_record = {"status": "error", "reason": str(exc)}
         if pipeline is not None:
             error_record["pipeline"] = pipeline
-        _write_json_output(args.json_output, error_record)
+        _write_json_output(json_output, error_record)
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
@@ -48,7 +50,7 @@ def generate(args) -> int:
         result["overlay_visualization"] = visualization
     if evidence_summary:
         result["evidence_summary"] = evidence_summary
-    _write_json_output(args.json_output, result)
+    _write_json_output(json_output, result)
     if not (args.print_overlay_dot or args.print_evidence_summary):
         print(f"output {result['candidate_path']}")
     return 0
@@ -66,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("generated/kernmorph"),
+        default=baseline_candidate_root("kernmorph"),
         help="Output directory for generated candidates.",
     )
     parser.add_argument("--function-name", default="generated_kernel")
@@ -123,6 +125,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     return generate(args)
+
+
+def _default_json_output(output_dir: Path, task: str) -> Path | None:
+    if Path(output_dir).resolve() != baseline_candidate_root("kernmorph").resolve():
+        return None
+    return baseline_generation_result_root("kernmorph") / task / "result.json"
 
 
 def _json_safe(value):
