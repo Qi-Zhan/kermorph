@@ -970,6 +970,60 @@ def generated_kernel(x, params):
     assert verification.cases[0].comparison["dtype"] == "fp32"
 
 
+def test_verifier_fails_when_artifact_source_errors(tmp_path):
+    (tmp_path / "source.py").write_text(
+        """
+def run_kernmorph_source(x, params):
+    return x
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "reference.py").write_text(
+        """
+def reference(x, params):
+    return x
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "metrics.py").write_text(
+        """
+import torch
+
+
+def compare(actual, expected, dtype):
+    return {"passed": bool(torch.allclose(actual, expected)), "dtype": dtype}
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(tmp_path / "source.py")
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(torch.tensor([1.0]), {}),
+        source_runtime=SourceRuntimeCaptureResult(capture=ValueCapture(), source_program=source_program),
+        correspondence=ExecutionCorrespondence(),
+        delta_lowerings=(),
+    )
+    candidate = ProgramCandidate(
+        name="broken_artifact",
+        source="""
+def generated_kernel(x, params):
+    return x
+""",
+        artifact_source="""
+def generated_kernel(x, params):
+    raise RuntimeError("artifact broke")
+""",
+    )
+
+    verification = CandidateVerifier().verify(candidate, inputs, "generated_kernel")
+
+    assert verification.status == "failed"
+    assert [case.label for case in verification.cases] == ["witness", "artifact:witness"]
+    assert verification.cases[1].status == "error"
+    assert "artifact broke" in verification.cases[1].reason
+
+
 def _make_simple_task(task_dir: Path) -> SynthesisInputs:
     (task_dir / "source.py").write_text(
         """

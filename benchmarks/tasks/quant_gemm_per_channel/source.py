@@ -307,7 +307,7 @@ def _kernmorph_quant_source_kernel(
             other=0,
         ).to(tl.float32)
         scale_vals = tl.load(scales + offs_n, mask=offs_n < N, other=0.0).to(tl.float32)
-        acc += tl.dot(a_vals, q_vals * scale_vals[None, :])
+        acc += tl.dot(a_vals, q_vals * scale_vals[None, :], input_precision="ieee")
 
     tl.store(output + offs_m[:, None] * N + offs_n[None, :], acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 

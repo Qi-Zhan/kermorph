@@ -165,9 +165,7 @@ _COMPOSE_MAX_SPLICES = 6
 _COMPOSE_MAX_PATCHES = 128
 _COMPOSE_BEAM_SIZE = 256
 _MULTI_USE_FLOW_MAX_REWRITES = 4
-_MIN_ARTIFACT_VERIFY_FREE_BYTES = 12 * 1024 * 1024 * 1024
 _SOURCE_DELTA_SCALE_SYMBOL = "source_delta_scale"
-_SOURCE_DELTA_SCALE_FACTORS = (1.44269504, 1.0)
 
 
 @dataclass(frozen=True)
@@ -212,6 +210,18 @@ class _ConstantReplacementTarget:
     expr: ast.expr
     label: str
     scalar_symbol: str | None = None
+
+
+@dataclass(frozen=True)
+class _ScaleBindingOption:
+    bindings: dict[str, ast.expr]
+    kernel_arguments: tuple[KernelArgument, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ScaleExprOption:
+    expr: ast.expr
+    kernel_arguments: tuple[KernelArgument, ...] = ()
 
 
 class CandidateGenerator(Protocol):
@@ -313,21 +323,6 @@ class CandidateVerifier:
         inputs: SynthesisInputs,
         function_name: str,
     ) -> tuple[VerificationCaseResult, ...]:
-        if not torch.cuda.is_available():
-            return ()
-        if not _cuda_has_artifact_verification_memory():
-            return ()
-        task_name = inputs.task_dir.name
-        try:
-            task_spec = load_task_spec(task_name)
-            reference_fn = load_reference(task_name)
-            metrics = load_metrics(task_name)
-            make_inputs = load_inputs(task_name)
-        except KeyError:
-            return ()
-        seq_lens = _artifact_verification_seq_lens(task_name)
-        if not seq_lens:
-            return ()
         cases: list[VerificationCaseResult] = []
         with tempfile.TemporaryDirectory(prefix="kernmorph-artifact-verify-") as directory:
             candidate_path = Path(directory) / "candidate.py"
@@ -336,32 +331,88 @@ class CandidateVerifier:
                 candidate_fn = _load_callable_from_file(candidate_path, function_name)
             except Exception as exc:  # noqa: BLE001 - verification setup errors are search results.
                 return (VerificationCaseResult(status="error", label="artifact:load", reason=str(exc)),)
-            model_config = load_model_config("llama2_7b")
-            for seq_len in seq_lens:
-                label = f"artifact:seq_len={seq_len}"
+
+            cases.append(self._verify_artifact_witness_case(candidate_fn, inputs))
+            if not cases[-1].passed:
+                return tuple(cases)
+
+            task_name = inputs.task_dir.name
+            if (inputs.task_dir / "spec.py").exists():
                 try:
-                    task_inputs = make_inputs(task_spec, model_config, seq_len, "fp16", "cuda", 17)
-                    reference_inputs = _clone_task_inputs(task_inputs)
-                    candidate_inputs = _clone_task_inputs(task_inputs)
-                    with torch.no_grad():
-                        expected = reference_fn(*reference_inputs)
-                        actual = candidate_fn(*candidate_inputs)
-                    actual_for_compare, expected_for_compare = _align_outputs_for_compare(actual, expected, "fp16")
-                    comparison = metrics.compare(actual_for_compare, expected_for_compare, "fp16")
-                    status = "passed" if bool(comparison.get("passed")) else "failed"
-                    cases.append(VerificationCaseResult(label=label, status=status, comparison=comparison))
-                except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
-                    torch.cuda.empty_cache()
-                    cases.append(VerificationCaseResult(label=label, status="error", reason=str(exc)))
+                    task_spec = load_task_spec(task_name)
+                    reference_fn = load_reference(task_name)
+                    metrics = load_metrics(task_name)
+                    make_inputs = load_inputs(task_name)
+                except Exception as exc:  # noqa: BLE001 - official task setup must not be silently ignored.
+                    setup_error = VerificationCaseResult(
+                        status="error",
+                        label="artifact:task_setup",
+                        reason=str(exc),
+                    )
+                    return (*cases, setup_error)
+
+                cases.extend(
+                    self._verify_artifact_heldout_cases(
+                        candidate_fn,
+                        reference_fn,
+                        metrics,
+                        make_inputs,
+                        task_spec,
+                        task_name,
+                    )
+                )
         return tuple(cases)
 
+    def _verify_artifact_witness_case(self, candidate_fn, inputs: SynthesisInputs) -> VerificationCaseResult:
+        label = "artifact:witness"
+        reference_fn = _load_callable_from_file(inputs.task_dir / "reference.py", "reference")
+        metrics = _load_module_from_file(inputs.task_dir / "metrics.py")
+        task_inputs = inputs.example_inputs
+        reference_inputs = _clone_task_inputs(task_inputs)
+        candidate_inputs = _clone_task_inputs(task_inputs)
+        try:
+            with torch.no_grad():
+                expected = reference_fn(*reference_inputs)
+                actual = candidate_fn(*candidate_inputs)
+            dtype_label = self._source_dtype_label(inputs, task_inputs)
+            actual_for_compare, expected_for_compare = _align_outputs_for_compare(actual, expected, dtype_label)
+            comparison = metrics.compare(actual_for_compare, expected_for_compare, dtype_label)
+            status = "passed" if bool(comparison.get("passed")) else "failed"
+            return VerificationCaseResult(label=label, status=status, comparison=comparison)
+        except Exception as exc:  # noqa: BLE001 - artifact execution errors are verification failures.
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return VerificationCaseResult(label=label, status="error", reason=str(exc))
 
-def _cuda_has_artifact_verification_memory() -> bool:
-    try:
-        free_bytes, _ = torch.cuda.mem_get_info()
-    except Exception:  # noqa: BLE001 - memory probing is only a verifier gate.
-        return True
-    return free_bytes >= _MIN_ARTIFACT_VERIFY_FREE_BYTES
+    def _verify_artifact_heldout_cases(
+        self,
+        candidate_fn,
+        reference_fn,
+        metrics,
+        make_inputs,
+        task_spec: dict[str, Any],
+        task_name: str,
+    ) -> tuple[VerificationCaseResult, ...]:
+        cases: list[VerificationCaseResult] = []
+        model_config = load_model_config("llama2_7b")
+        for seq_len in _artifact_verification_seq_lens(task_name):
+            label = f"artifact:seq_len={seq_len}"
+            try:
+                task_inputs = make_inputs(task_spec, model_config, seq_len, "fp16", "cuda", 17)
+                reference_inputs = _clone_task_inputs(task_inputs)
+                candidate_inputs = _clone_task_inputs(task_inputs)
+                with torch.no_grad():
+                    expected = reference_fn(*reference_inputs)
+                    actual = candidate_fn(*candidate_inputs)
+                actual_for_compare, expected_for_compare = _align_outputs_for_compare(actual, expected, "fp16")
+                comparison = metrics.compare(actual_for_compare, expected_for_compare, "fp16")
+                status = "passed" if bool(comparison.get("passed")) else "failed"
+                cases.append(VerificationCaseResult(label=label, status=status, comparison=comparison))
+            except Exception as exc:  # noqa: BLE001 - keep candidate failure local.
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                cases.append(VerificationCaseResult(label=label, status="error", reason=str(exc)))
+        return tuple(cases)
 
 
 class ProgramSynthesisLoop:
@@ -407,21 +458,6 @@ class ProgramSynthesisLoop:
 
 
 def _artifact_verification_seq_lens(task_name: str) -> tuple[int, ...]:
-    attention_tasks = {
-        "causal",
-        "prefix_lm",
-        "causal_blockwise_mask",
-        "share_question_mask",
-        "sliding_window",
-        "global_sliding_window",
-        "softcap",
-        "relative_position",
-        "relu_attention",
-        "sigmoid_attention",
-        "combo",
-    }
-    if task_name not in attention_tasks:
-        return ()
     non_degenerate = {
         "prefix_lm",
         "causal_blockwise_mask",
@@ -1249,14 +1285,15 @@ def _enumerate_delta_splice_options(
                 yielded = True
                 slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
                 bindings = {**load_bindings, **index_bindings}
-                for scale_bindings in _source_delta_scale_binding_options(inputs, slot_with_args, computation):
-                    scaled_bindings = {**bindings, **scale_bindings}
+                for scale_option in _source_delta_scale_binding_options(inputs, source_values, slot_with_args, computation):
+                    slot_for_splice = _slot_with_kernel_arguments(slot_with_args, scale_option.kernel_arguments)
+                    scaled_bindings = {**bindings, **scale_option.bindings}
                     simple_splice = _build_delta_splice(
                         inputs,
                         computation,
                         lowering,
                         helper_name,
-                        slot_with_args,
+                        slot_for_splice,
                         scaled_bindings,
                     )
                     yield _SpliceOption((simple_splice,))
@@ -1266,7 +1303,7 @@ def _enumerate_delta_splice_options(
                         computation,
                         lowering,
                         helper_name,
-                        slot_with_args,
+                        slot_for_splice,
                         scaled_bindings,
                         lowering_index,
                     )
@@ -1324,46 +1361,200 @@ def _multi_use_value_flow_options_for_slot(
 
 def _source_delta_scale_binding_options(
     inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
     slot: SourceValueSlot,
     computation: DeltaComputation,
-) -> tuple[dict[str, ast.expr], ...]:
+) -> tuple[_ScaleBindingOption, ...]:
     if _SOURCE_DELTA_SCALE_SYMBOL not in _collect_scalar_symbols(computation.value):
-        return ({},)
+        return (_ScaleBindingOption({}),)
 
     placeholder = _scalar_placeholder(_SOURCE_DELTA_SCALE_SYMBOL)
-    options: list[dict[str, ast.expr]] = [{}]
-    seen = {ast.dump(ast.Constant(value=1.0), include_attributes=False)}
-    for scalar_name in _source_float_scalar_names(inputs, slot):
-        for factor in _SOURCE_DELTA_SCALE_FACTORS:
-            expr = ast.BinOp(
-                left=ast.Constant(value=factor),
-                op=ast.Div(),
-                right=ast.Name(id=scalar_name, ctx=ast.Load()),
+    return tuple(
+        _ScaleBindingOption(
+            bindings={placeholder: option.expr},
+            kernel_arguments=option.kernel_arguments,
+        )
+        for option in _source_delta_scale_options(inputs, source_values, slot)
+    )
+
+
+def _source_delta_scale_options(
+    inputs: SynthesisInputs,
+    source_values: SourceValueGraph,
+    slot: SourceValueSlot,
+) -> tuple[_ScaleExprOption, ...]:
+    value_expr = slot.value_expr or ast.Name(id=slot.value_name, ctx=ast.Load())
+    if _is_name_expr(value_expr, slot.value_name):
+        base_name = slot.value_name
+        slot_scale = _ScaleExprOption(ast.Constant(value=1.0))
+    else:
+        decomposition = _direct_scale_decomposition(value_expr)
+        if decomposition is not None:
+            base_name, scale = decomposition
+            slot_scale = _ScaleExprOption(scale)
+        elif _expr_mentions_name(value_expr, slot.value_name):
+            raise UnsupportedSynthesisError(
+                f"cannot infer source delta scale from source value expression {ast.unparse(value_expr)!r}"
             )
-            key = ast.dump(expr, include_attributes=False)
-            if key in seen:
-                continue
-            seen.add(key)
-            options.append({placeholder: expr})
-    return tuple(options)
+        else:
+            return (_ScaleExprOption(ast.Constant(value=1.0)),)
+
+    semantic_scales = _semantic_value_scale_options(inputs.source_program, source_values, slot, base_name)
+    if not semantic_scales:
+        return (_ScaleExprOption(ast.Constant(value=1.0)),)
+
+    return tuple(
+        _ScaleExprOption(
+            expr=_scale_ratio_expr(slot_scale.expr, semantic_scale.expr),
+            kernel_arguments=semantic_scale.kernel_arguments,
+        )
+        for semantic_scale in semantic_scales
+    )
 
 
-def _source_float_scalar_names(inputs: SynthesisInputs, slot: SourceValueSlot) -> tuple[str, ...]:
-    snapshot = _snapshot_for_source_node(inputs.source_runtime.capture.snapshots, slot.producer_node_id)
-    if snapshot is None:
-        return ()
-    scope_node_id = slot.consumer_node_id or slot.producer_node_id
-    in_scope = set(_in_scope_names(inputs.source_program, scope_node_id))
-    names: list[str] = []
-    for name, value in snapshot.loop_vars.items():
-        if name not in in_scope or name in names:
+def _semantic_value_scale_options(
+    source_program: SourceProgram,
+    source_values: SourceValueGraph,
+    slot: SourceValueSlot,
+    base_name: str,
+) -> tuple[_ScaleExprOption, ...]:
+    options: list[_ScaleExprOption] = []
+    if slot.consumer_node_id is not None:
+        consumer = _source_ast_node_by_id(source_program, slot.consumer_node_id)
+        if isinstance(consumer, ast.Assign):
+            scale = _find_direct_value_scale_expr(consumer.value, base_name)
+            if scale is not None:
+                options.append(_ScaleExprOption(scale))
+
+    function_name = _source_function_name_for_node(source_program, slot.consumer_node_id)
+    if function_name is None:
+        function_name = _source_function_name_for_node(source_program, slot.producer_node_id)
+    if function_name is None:
+        return tuple(options)
+
+    for expression_slot in source_values.expression_slots_for_function(function_name):
+        if expression_slot.producer_node_id != slot.producer_node_id:
             continue
-        if not isinstance(value, float):
+        expr = expression_slot.value_expr
+        if expr is None:
             continue
-        if not math.isfinite(value) or value == 0.0:
+        decomposition = _find_direct_scale_decomposition(expr)
+        if decomposition is None:
             continue
-        names.append(name)
-    return tuple(names)
+        value_name, scale = decomposition
+        if value_name != base_name:
+            continue
+        options.append(_ScaleExprOption(scale, expression_slot.kernel_arguments))
+    return _dedupe_scale_options(sorted(options, key=_scale_option_priority))
+
+
+def _find_direct_value_scale_expr(expr: ast.AST, value_name: str) -> ast.expr | None:
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.expr):
+            continue
+        scale = _direct_value_scale_expr(node, value_name)
+        if scale is not None:
+            return scale
+    return None
+
+
+def _find_direct_scale_decomposition(expr: ast.AST) -> tuple[str, ast.expr] | None:
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.expr):
+            continue
+        decomposition = _direct_scale_decomposition(node)
+        if decomposition is not None:
+            return decomposition
+    return None
+
+
+def _direct_scale_decomposition(expr: ast.expr) -> tuple[str, ast.expr] | None:
+    if not isinstance(expr, ast.BinOp) or not isinstance(expr.op, ast.Mult):
+        return None
+    if isinstance(expr.left, ast.Name):
+        return expr.left.id, copy.deepcopy(expr.right)
+    if isinstance(expr.right, ast.Name):
+        return expr.right.id, copy.deepcopy(expr.left)
+    return None
+
+
+def _direct_value_scale_expr(expr: ast.expr, value_name: str) -> ast.expr | None:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        if _is_name_expr(expr.left, value_name):
+            return copy.deepcopy(expr.right)
+        if _is_name_expr(expr.right, value_name):
+            return copy.deepcopy(expr.left)
+    return None
+
+
+def _dedupe_scale_options(options: list[_ScaleExprOption]) -> tuple[_ScaleExprOption, ...]:
+    result: list[_ScaleExprOption] = []
+    seen: set[tuple[str, tuple[tuple[str, str, str], ...]]] = set()
+    for option in options:
+        key = (
+            ast.dump(option.expr, include_attributes=False),
+            tuple(
+                (
+                    argument.kernel_name,
+                    argument.arg_name,
+                    ast.dump(argument.source_expr, include_attributes=False),
+                )
+                for argument in option.kernel_arguments
+            ),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(option)
+    return tuple(result)
+
+
+def _scale_option_priority(option: _ScaleExprOption) -> tuple[int, str]:
+    if option.kernel_arguments and all(_is_passthrough_kernel_argument(argument) for argument in option.kernel_arguments):
+        return (0, ast.unparse(ast.fix_missing_locations(copy.deepcopy(option.expr))))
+    if not option.kernel_arguments:
+        return (1, ast.unparse(ast.fix_missing_locations(copy.deepcopy(option.expr))))
+    return (2, ast.unparse(ast.fix_missing_locations(copy.deepcopy(option.expr))))
+
+
+def _is_passthrough_kernel_argument(argument: KernelArgument) -> bool:
+    return isinstance(argument.source_expr, ast.Name) and argument.source_expr.id == argument.arg_name
+
+
+def _scale_ratio_expr(numerator: ast.expr, denominator: ast.expr) -> ast.expr:
+    if ast.dump(numerator, include_attributes=False) == ast.dump(denominator, include_attributes=False):
+        return ast.Constant(value=1.0)
+    if isinstance(numerator, ast.Constant) and numerator.value == 1:
+        return _inverse_scale_expr(denominator)
+    if isinstance(denominator, ast.Constant) and denominator.value == 1:
+        return copy.deepcopy(numerator)
+    return ast.BinOp(
+        left=copy.deepcopy(numerator),
+        op=ast.Div(),
+        right=copy.deepcopy(denominator),
+    )
+
+
+def _inverse_scale_expr(scale: ast.expr) -> ast.expr:
+    if isinstance(scale, ast.Constant) and scale.value == 1:
+        return ast.Constant(value=1.0)
+    return ast.BinOp(
+        left=ast.Constant(value=1.0),
+        op=ast.Div(),
+        right=copy.deepcopy(scale),
+    )
+
+
+def _is_name_expr(expr: ast.AST, name: str) -> bool:
+    return isinstance(expr, ast.Name) and expr.id == name
+
+
+def _expr_mentions_name(expr: ast.AST, name: str) -> bool:
+    return any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(expr))
+
+
+def _source_ast_node_by_id(source_program: SourceProgram, node_id: SourceNodeId) -> ast.AST | None:
+    return next((node for node in ast.walk(source_program.ast) if get_source_node_id(node) == node_id), None)
 
 
 def _expression_slot_index(
@@ -1425,14 +1616,15 @@ def _enumerate_expression_delta_splices(
                     yielded = True
                     slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
                     bindings = {**load_bindings, **index_bindings}
-                    for scale_bindings in _source_delta_scale_binding_options(inputs, slot_with_args, computation):
+                    for scale_option in _source_delta_scale_binding_options(inputs, source_values, slot_with_args, computation):
+                        slot_for_splice = _slot_with_kernel_arguments(slot_with_args, scale_option.kernel_arguments)
                         yield _build_expression_delta_splice(
                             inputs,
                             computation,
                             lowering,
                             helper_name,
-                            slot_with_args,
-                            {**bindings, **scale_bindings},
+                            slot_for_splice,
+                            {**bindings, **scale_option.bindings},
                         )
             except UnsupportedSynthesisError as exc:
                 failures.append(f"{slot.value_name}@{slot.slot_node_id}: {exc}")
@@ -1449,7 +1641,7 @@ def _enumerate_constant_replacement_splices(
     computation: DeltaComputation,
     lowering: DeltaLowering,
 ) -> Iterable[DeltaSplice]:
-    target_values = _small_constant_replacement_targets(inputs, computation)
+    target_values = _constant_replacement_targets(inputs, computation)
     if not target_values:
         return
 
@@ -1512,14 +1704,15 @@ def _enumerate_replacement_delta_splices(
                     )
                     site = _replacement_site_with_kernel_arguments(site, load_kernel_arguments)
                     bindings = {**load_bindings, **index_bindings}
-                    for scale_bindings in _source_delta_scale_binding_options(inputs, site.input_slot, computation):
+                    for scale_option in _source_delta_scale_binding_options(inputs, source_values, site.input_slot, computation):
+                        site_for_splice = _replacement_site_with_kernel_arguments(site, scale_option.kernel_arguments)
                         yield _build_replacement_delta_splice(
                             inputs,
                             computation,
                             lowering,
                             helper_name,
-                            site,
-                            {**bindings, **scale_bindings},
+                            site_for_splice,
+                            {**bindings, **scale_option.bindings},
                         )
         except UnsupportedSynthesisError:
             continue
@@ -1563,14 +1756,15 @@ def _enumerate_output_tail_delta_splices(
                     site = _output_tail_site_with_kernel_arguments(site, load_kernel_arguments)
                     yielded = True
                     bindings = {**load_bindings, **index_bindings}
-                    for scale_bindings in _source_delta_scale_binding_options(inputs, site.input_slot, computation):
+                    for scale_option in _source_delta_scale_binding_options(inputs, source_values, site.input_slot, computation):
+                        site_for_splice = _output_tail_site_with_kernel_arguments(site, scale_option.kernel_arguments)
                         yield _build_output_tail_delta_splice(
                             inputs,
                             computation,
                             lowering,
                             helper_name,
-                            site,
-                            {**bindings, **scale_bindings},
+                            site_for_splice,
+                            {**bindings, **scale_option.bindings},
                         )
             except UnsupportedSynthesisError as exc:
                 failures.append(str(exc))
@@ -4242,12 +4436,10 @@ def _constant_slot_value(slot: SourceValueSlot) -> int | None:
     value = expr.value
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    if abs(value) > 8:
-        return None
     return value
 
 
-def _small_constant_replacement_targets(
+def _constant_replacement_targets(
     inputs: SynthesisInputs,
     computation: DeltaComputation,
 ) -> tuple[_ConstantReplacementTarget, ...]:
@@ -4260,29 +4452,26 @@ def _small_constant_replacement_targets(
                 if isinstance(symbol, str):
                     binding = inputs.scalar_env.binding(symbol)
                     if binding is not None:
-                        add_scalar_target(binding.value, symbol)
+                        add_binding_target(binding)
             for arg in value.args:
                 visit(arg)
             return
-        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
+        if isinstance(value, bool) or not isinstance(value, int) or value == 0:
             return
-        add_target(value, ast.Constant(value=value), str(value))
+        binding = inputs.scalar_env.resolve_constant(value)
+        if binding is not None:
+            add_binding_target(binding)
 
-    def add_target(value: object, expr: ast.expr, label: str) -> None:
-        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
-            return
-        targets.setdefault(label, _ConstantReplacementTarget(value=value, expr=expr, label=label))
-
-    def add_scalar_target(value: object, symbol: str) -> None:
-        if isinstance(value, bool) or not isinstance(value, int) or value == 0 or abs(value) > 8:
+    def add_binding_target(binding) -> None:
+        if isinstance(binding.value, bool) or not isinstance(binding.value, int) or binding.value == 0:
             return
         targets.setdefault(
-            symbol,
+            binding.name,
             _ConstantReplacementTarget(
-                value=value,
-                expr=ast.Name(id=symbol, ctx=ast.Load()),
-                label=symbol,
-                scalar_symbol=symbol,
+                value=binding.value,
+                expr=ast.Name(id=binding.name, ctx=ast.Load()),
+                label=binding.name,
+                scalar_symbol=binding.name,
             ),
         )
 

@@ -29,6 +29,14 @@ from kernmorph.source_runtime import SourceRuntimeCaptureResult, capture_source_
 from kernmorph.synthesis import UnsupportedSynthesisError, SynthesisInputs, summarize_source, synthesize_candidate_for_task
 
 
+_PIPELINE_WITNESS_MODEL = {
+    "q_heads": 2,
+    "kv_heads": 2,
+    "head_dim": 32,
+    "attention": "MHA",
+}
+
+
 class SynthesisUnavailableError(RuntimeError):
     def __init__(self, message: str, pipeline: dict):
         super().__init__(message)
@@ -46,7 +54,7 @@ class KernMorph:
     @staticmethod
     def infer_graph_delta_for_task(task_dir: Path) -> OverlayGraph:
         """Export a benchmark task's references and diff their FX graphs."""
-        example_inputs = make_example_inputs(task_dir)
+        example_inputs = make_example_inputs(task_dir, model=_PIPELINE_WITNESS_MODEL)
         return diff_task_fx_graphs(task_dir, example_inputs=example_inputs)
 
     def generate(
@@ -187,7 +195,11 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
 
     # One sample run drives all later evidence: FX values, source runtime values,
     # and any concrete inputs needed to lower isolated delta subgraphs.
-    example_inputs = make_example_inputs(task_dir, device=_pipeline_witness_device())
+    example_inputs = make_example_inputs(
+        task_dir,
+        device=_pipeline_witness_device(),
+        model=_PIPELINE_WITNESS_MODEL,
+    )
     graphs = export_task_graphs(task_dir, example_inputs=example_inputs)
     overlay = diff_fx_graphs(graphs.source_graph_module, graphs.target_graph_module)
     regions = tuple(find_replacement_regions(overlay))

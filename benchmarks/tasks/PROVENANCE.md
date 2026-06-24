@@ -1,12 +1,24 @@
 # Benchmark Task Source Provenance
 
-This file records the current provenance of the benchmark `source.py` programs.
-It is based on the source-file headers, `README.md`, and local git history.
+This file records the provenance of the benchmark `source.py` programs as they
+exist in this repository snapshot.
 
-This is not yet an exact upstream reproduction manifest. The repository did not
-record the original upstream commit SHA, retrieval date, or Triton version for
-the imported tutorial code. Treat the URLs below as source lineage and evidence,
-not as byte-for-byte reconstruction metadata.
+Current verified upstream snapshot:
+
+- Triton repository: `triton-lang/triton`
+- Triton tag: `v3.4.0`
+- Triton commit: `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`
+- Triton release date: `2025-07-30`
+- Local audit/reconciliation date: `2026-06-21`
+- Project toolchain pin: `triton==3.4.0`, `torch==2.8.0`
+
+Upstream Triton files are under the repository MIT-style `LICENSE`. The
+`moe_grouped_gemm_gate` source also preserves the NVIDIA copyright block
+already present in the upstream tutorial file.
+
+The original first-import timestamp is not recoverable from local git history,
+so this document records a verified upstream snapshot and the local adaptation
+layer instead of claiming exact historical ingestion metadata.
 
 ## Local History
 
@@ -16,76 +28,65 @@ The benchmark task sources were introduced together by:
 361c93b Initial KernMorph scaffold
 ```
 
-Many task entrypoints and wrappers were later adapted for the KernMorph
-source/reference/input interface by:
+They were later adapted to the KernMorph source/reference/input interface by
+local harness commits such as:
 
 ```text
 bba97a1 Prepare value-guided patch synthesis framework
+f755ce1 Generalize value-guided synthesis
+e8ff173 Add source-kernel backends for row reductions
+a7086b4 Generalize output-tail synthesis and restore matmul autotune
+eec35c9 Generalize view lowering and multi-splice synthesis
 ```
 
-These local adaptations are part of the benchmark harness. They do not imply
-that every task variant has a separate upstream Triton kernel.
+These local adaptations are benchmark harness work. They do not imply new
+upstream authorship for the copied Triton kernels.
 
 ## Attention Tasks
 
-The attention tasks share the same source lineage: Triton's fused attention
-tutorial implementation of FlashAttention v2. The `source.py` headers identify
-the program as "Fused Attention", credit the OpenAI kernel team, and reference
-FlashAttention v2, the original FlashAttention paper, and Rabe/Staats.
+All attention variants share the same upstream source lineage:
 
-Upstream lineage:
-
-- Triton fused attention tutorial:
-  <https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html>
-- FlashAttention v2 paper:
-  <https://tridao.me/publications/flash2/flash2.pdf>
-- FlashAttention paper:
-  <https://arxiv.org/abs/2205.14135>
-- Rabe and Staats:
-  <https://arxiv.org/pdf/2112.05682v2.pdf>
+- Upstream file: `python/tutorials/06-fused-attention.py`
+- Upstream snapshot: Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`
+- License: Triton upstream MIT-style `LICENSE`
+- Retrieval/audit date for this manifest: `2026-06-21`
 
 Tasks using this source lineage:
 
-| Task | Source basis | Variant role |
+| Task | Source basis | Local adaptation |
 | --- | --- | --- |
-| `causal` | Triton fused attention tutorial | Standard causal target semantics. |
-| `prefix_lm` | Triton fused attention tutorial | PrefixLM target semantics. |
-| `causal_blockwise_mask` | Triton fused attention tutorial | Block-restricted causal target semantics. |
-| `share_question_mask` | Triton fused attention tutorial | Shared-question target semantics. |
-| `sliding_window` | Triton fused attention tutorial | Local causal sliding-window target semantics. |
-| `global_sliding_window` | Triton fused attention tutorial | Sliding-window plus global-prefix target semantics. |
-| `softcap` | Triton fused attention tutorial | Softcap score-transform target semantics. |
-| `relative_position` | Triton fused attention tutorial | Relative-position bias target semantics. |
-| `relu_attention` | Triton fused attention tutorial | ReLU-normalized attention target semantics. |
-| `sigmoid_attention` | Triton fused attention tutorial | Sigmoid-normalized attention target semantics. |
-| `combo` | Triton fused attention tutorial | Combined PrefixLM, softcap, and sigmoid-normalized target semantics. |
-
-The variant semantics are defined by each task's `reference.py`, `inputs.py`,
-and `spec.py`. The method input remains the optimized Triton `source.py` plus
-the task-local references; `spec.py` is evaluation metadata.
+| `causal` | Triton fused attention tutorial | `run_kernmorph_source(q, k, v, params)` wrapper and task-local benchmark inputs; semantics live in `reference.py`. |
+| `prefix_lm` | Triton fused attention tutorial | Same source kernel family with PrefixLM semantics in `reference.py`. |
+| `causal_blockwise_mask` | Triton fused attention tutorial | Same source kernel family with block-restricted causal semantics in `reference.py`. |
+| `share_question_mask` | Triton fused attention tutorial | Same source kernel family with shared-question semantics in `reference.py`. |
+| `sliding_window` | Triton fused attention tutorial | Same source kernel family with sliding-window semantics in `reference.py`. |
+| `global_sliding_window` | Triton fused attention tutorial | Same source kernel family with global-token semantics in `reference.py`. |
+| `softcap` | Triton fused attention tutorial | Same source kernel family with softcap semantics in `reference.py`. |
+| `relative_position` | Triton fused attention tutorial | Same source kernel family with relative-position bias semantics in `reference.py`. |
+| `relu_attention` | Triton fused attention tutorial | Same source kernel family with ReLU-normalized attention semantics in `reference.py`. |
+| `sigmoid_attention` | Triton fused attention tutorial | Same source kernel family with sigmoid-normalized attention semantics in `reference.py`. |
+| `combo` | Triton fused attention tutorial | Same source kernel family with PrefixLM + softcap + sigmoid-normalized semantics in `reference.py`. |
 
 ## Non-Attention Tasks
 
-These tasks were included to exercise the same source/reference/variant
-benchmark shape outside attention. Their current source lineage is:
+These tasks reuse the same benchmark shape outside attention.
 
-| Task | Family | Source lineage | Evidence in repository |
+| Task | Upstream file or origin | Upstream snapshot / license | Local adaptation |
 | --- | --- | --- | --- |
-| `matmul_bias_gelu` | `matmul` | Triton matrix multiplication tutorial: <https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html> | `source.py` header is "Matrix Multiplication" and keeps tutorial prose. |
-| `softmax_masked_log` | `softmax` | Triton fused softmax tutorial: <https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html> | `source.py` header is "Fused Softmax" and keeps tutorial prose. |
-| `rmsnorm_residual_affine` | `normalization` | Task-local Triton RMSNorm source program. | No external tutorial header is present in `source.py`. |
-| `moe_grouped_gemm_gate` | `moe` | Triton grouped GEMM tutorial lineage: <https://triton-lang.org/main/getting-started/tutorials/08-grouped-gemm.html> | `source.py` header is "Group GEMM" and includes the NVIDIA copyright/license block. |
-| `quant_gemm_per_channel` | `quantized_gemm` | Triton block-scaled matmul tutorial lineage: <https://triton-lang.org/main/getting-started/tutorials/10-block-scaled-matmul.html> | `source.py` header is "Block Scaled Matrix Multiplication" and keeps tutorial prose. |
-| `embedding_position_pool` | `embedding` | Task-local Triton source program. | No external tutorial header is present in `source.py`; `README.md` marks it task-local. |
-| `stencil_boundary_relu` | `stencil` | Task-local Triton source program. | No external tutorial header is present in `source.py`; `README.md` marks it task-local. |
+| `matmul_bias_gelu` | `python/tutorials/03-matrix-multiplication.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(a, b, bias, params)` wrapper with local dtype restoration and benchmark-specific entrypoint. |
+| `softmax_masked_log` | `python/tutorials/02-fused-softmax.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(x, mask, params)` wrapper with task-local masked-log semantics in `reference.py`. |
+| `moe_grouped_gemm_gate` | `python/tutorials/08-grouped-gemm.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, upstream file already carries an NVIDIA MIT-style header | `run_kernmorph_source(x, expert_weight, expert_bias, expert_ids, gate, params)` wrapper and benchmark-local routing contract. |
+| `quant_gemm_per_channel` | `python/tutorials/10-block-scaled-matmul.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(a, qweight, scales, zero_points, bias, params)` wrapper with local quantization inputs and output handling. |
+| `rmsnorm_residual_affine` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |
+| `embedding_position_pool` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |
+| `stencil_boundary_relu` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |
 
-## Publication Checklist
+## Scope Notes
 
-Before treating this as final artifact metadata, pin the imported tutorial
-sources more precisely:
-
-- Record the upstream repository, commit SHA, file path, and retrieval date for
-  each tutorial-derived source.
-- Record local modifications relative to the upstream tutorial source.
-- Confirm and preserve applicable license notices for each imported source.
-- Keep task-local sources clearly separated from tutorial-derived sources.
+- `source.py` is the readable optimized Triton source artifact.
+- `source_reference.py`, `reference.py`, `inputs.py`, `metrics.py`, and
+  `spec.py` are benchmark harness files and are not part of upstream kernel
+  provenance.
+- Variant semantics belong in `reference.py` and `spec.py`, not in `source.py`.
+- Task-local kernels are intentionally kept separate from tutorial-derived
+  kernels so the provenance boundary stays explicit.
