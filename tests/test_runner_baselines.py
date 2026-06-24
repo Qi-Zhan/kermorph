@@ -16,7 +16,8 @@ from benchmarks.lib.baselines import (
 from baselines.flex_attention import common as flex_common
 from benchmarks.runners import render_vanilla_llm_prompt
 from benchmarks.runners import materialize_llm_candidate
-from benchmarks.runners import run_baselines
+from benchmarks.runners import generate_llm_response
+from benchmarks.runners import run as runner
 from benchmarks.runners import summarize_baselines
 
 
@@ -128,11 +129,11 @@ def test_flex_attention_gqa_uses_enable_gqa_when_available():
     assert enable_gqa is True
 
 
-def test_run_baselines_records_missing_vanilla_llm_candidates(monkeypatch, tmp_path):
+def test_runner_records_missing_vanilla_llm_candidates(monkeypatch, tmp_path):
     args = _args(tmp_path, baselines=["vanilla_llm"])
     _patch_common_runner_deps(monkeypatch)
 
-    records = run_baselines.run_one(args, "causal")
+    records = runner.run_one(args, "causal")
 
     assert len(records) == 1
     assert records[0]["baseline"] == "vanilla_llm"
@@ -141,7 +142,7 @@ def test_run_baselines_records_missing_vanilla_llm_candidates(monkeypatch, tmp_p
     assert records[0]["reason"] == "missing Vanilla LLM candidates"
 
 
-def test_run_baselines_selects_fastest_correct_vanilla_llm_candidate(monkeypatch, tmp_path):
+def test_runner_selects_fastest_correct_vanilla_llm_candidate(monkeypatch, tmp_path):
     candidate_root = tmp_path / "vanilla_llm" / "candidates"
     task_dir = candidate_root / "gpt5" / "causal"
     task_dir.mkdir(parents=True)
@@ -160,10 +161,10 @@ def test_run_baselines_selects_fastest_correct_vanilla_llm_candidate(monkeypatch
         raise AssertionError(f"unexpected candidate path {path}")
 
     timings = iter([10.0, 5.0, 2.5])
-    monkeypatch.setattr(run_baselines, "load_callable", fake_load_callable)
-    monkeypatch.setattr(run_baselines, "_time_callable", lambda fn, repeat, device: next(timings))
+    monkeypatch.setattr(runner, "load_callable", fake_load_callable)
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: next(timings))
 
-    records = run_baselines.run_one(args, "causal")
+    records = runner.run_one(args, "causal")
 
     assert [record["baseline"] for record in records] == ["pytorch_eager", "vanilla_llm"]
     assert records[0]["latency_ms"] == 10.0
@@ -175,7 +176,7 @@ def test_run_baselines_selects_fastest_correct_vanilla_llm_candidate(monkeypatch
     assert len(records[1]["attempts"]) == 2
 
 
-def test_run_baselines_records_actual_candidate_filename_as_sample(monkeypatch, tmp_path):
+def test_runner_records_actual_candidate_filename_as_sample(monkeypatch, tmp_path):
     candidate_root = tmp_path / "vanilla_llm" / "candidates"
     task_dir = candidate_root / "gpt5" / "causal"
     task_dir.mkdir(parents=True)
@@ -183,43 +184,25 @@ def test_run_baselines_records_actual_candidate_filename_as_sample(monkeypatch, 
     candidate.write_text("def generated_kernel(x):\n    return x\n", encoding="utf-8")
     args = _args(tmp_path, baselines=["pytorch_eager", "vanilla_llm"], vanilla_llm_root=candidate_root)
     _patch_common_runner_deps(monkeypatch)
-    monkeypatch.setattr(run_baselines, "load_callable", lambda path: (lambda x: x))
+    monkeypatch.setattr(runner, "load_callable", lambda path: (lambda x: x))
     timings = iter([10.0, 2.0])
-    monkeypatch.setattr(run_baselines, "_time_callable", lambda fn, repeat, device: next(timings))
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: next(timings))
 
-    records = run_baselines.run_one(args, "causal")
+    records = runner.run_one(args, "causal")
 
     assert records[1]["selected_sample"] == "candidate_03"
     assert records[1]["attempts"][0]["sample"] == "candidate_03"
 
 
-def test_run_baselines_runs_expert_candidate_from_external_file(monkeypatch, tmp_path):
-    candidate_root = tmp_path / "expert" / "candidates"
-    task_dir = candidate_root / "causal"
-    task_dir.mkdir(parents=True)
-    candidate = task_dir / "candidate.py"
-    candidate.write_text("def generated_kernel(x):\n    return x\n", encoding="utf-8")
-    args = _args(tmp_path, baselines=["expert"], expert_root=candidate_root)
-    _patch_common_runner_deps(monkeypatch)
-    monkeypatch.setattr(run_baselines, "load_callable", lambda path: (lambda x: x))
-    monkeypatch.setattr(run_baselines, "_time_callable", lambda fn, repeat, device: 3.0)
-
-    records = run_baselines.run_one(args, "causal")
-
-    assert records[0]["baseline"] == "expert"
-    assert records[0]["status"] == "ok"
-    assert records[0]["candidate_path"].endswith("expert/candidates/causal/candidate.py")
-    assert records[0]["latency_ms"] == 3.0
-
-
-def test_run_baselines_flex_attention_unsupported_record(monkeypatch, tmp_path):
+def test_runner_flex_attention_unsupported_record(monkeypatch, tmp_path):
     args = _args(tmp_path, baselines=["flex_attention"])
     _patch_common_runner_deps(monkeypatch)
 
-    records = run_baselines.run_one(args, "relu_attention")
+    records = runner.run_one(args, "relu_attention")
 
     assert records == [
         {
+            "mode": "benchmark",
             "baseline": "flex_attention",
             "baseline_display": "FlexAttention",
             "baseline_kind": "compiler",
@@ -236,28 +219,28 @@ def test_run_baselines_flex_attention_unsupported_record(monkeypatch, tmp_path):
     ]
 
 
-def test_run_baselines_runs_flex_attention_candidate(monkeypatch, tmp_path):
+def test_runner_runs_flex_attention_candidate(monkeypatch, tmp_path):
     flex_root = tmp_path / "flex_attention" / "candidates"
     task_dir = flex_root / "causal"
     task_dir.mkdir(parents=True)
     (task_dir / "candidate.py").write_text("def generated_kernel(q, k, v, params):\n    return q\n", encoding="utf-8")
     args = _args(tmp_path, baselines=["flex_attention"], flex_attention_root=flex_root)
     _patch_common_runner_deps(monkeypatch)
-    monkeypatch.setattr(run_baselines, "load_callable", lambda path: (lambda x: x))
-    monkeypatch.setattr(run_baselines, "_time_callable", lambda fn, repeat, device: 3.0)
+    monkeypatch.setattr(runner, "load_callable", lambda path: (lambda x: x))
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: 3.0)
 
-    records = run_baselines.run_one(args, "causal")
+    records = runner.run_one(args, "causal")
 
     assert records[0]["baseline"] == "flex_attention"
     assert records[0]["status"] == "ok"
     assert records[0]["candidate_path"].endswith("flex_attention/candidates/causal/candidate.py")
 
 
-def test_run_baselines_qimeng_attention_uses_candidate_root(monkeypatch, tmp_path):
+def test_runner_qimeng_attention_uses_candidate_root(monkeypatch, tmp_path):
     args = _args(tmp_path, baselines=["qimeng_attention"])
     _patch_common_runner_deps(monkeypatch)
 
-    records = run_baselines.run_one(args, "relu_attention")
+    records = runner.run_one(args, "relu_attention")
     record = records[0]
 
     assert record["status"] == "missing"
@@ -266,7 +249,7 @@ def test_run_baselines_qimeng_attention_uses_candidate_root(monkeypatch, tmp_pat
 
 
 def test_markdown_table_includes_baseline_names_and_selection():
-    table = run_baselines._markdown_table(
+    table = runner._markdown_table(
         [
             {
                 "status": "ok",
@@ -493,6 +476,52 @@ def test_materialize_llm_candidate_cli_all_writes_multiple_candidates(tmp_path):
     assert (output_dir / "candidate_01.py").is_file()
 
 
+def test_generate_llm_response_saves_raw_response_and_materializes_candidate(monkeypatch, tmp_path):
+    prompt = tmp_path / "prompts" / "gpt5" / "causal" / "prompt_00.txt"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text("write a candidate", encoding="utf-8")
+    response = tmp_path / "generation_results" / "gpt5" / "causal" / "sample_00.json"
+
+    def fake_chat_completion(base_url, api_key, payload, timeout):
+        assert base_url == "https://example.test/v1"
+        assert api_key == "secret"
+        assert payload["messages"][-1]["content"] == "write a candidate"
+        assert timeout == 12
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "```python\ndef generated_kernel(x):\n    return x\n```"
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr(generate_llm_response, "create_chat_completion", fake_chat_completion)
+
+    output = generate_llm_response.generate_response_file(
+        "vanilla_llm",
+        "gpt5",
+        "causal",
+        0,
+        prompt,
+        response,
+        "gpt-test",
+        "https://example.test/v1",
+        "secret",
+        0.0,
+        128,
+        12,
+    )
+    candidate = tmp_path / "candidate.py"
+    materialize_llm_candidate.materialize_candidate(output, candidate)
+
+    record = json.loads(response.read_text(encoding="utf-8"))
+    assert record["request"]["model"] == "gpt-test"
+    assert record["response"]["choices"][0]["message"]["content"].startswith("```python")
+    assert candidate.read_text(encoding="utf-8") == "def generated_kernel(x):\n    return x\n"
+
+
 def test_summarize_baselines_computes_status_counts_and_geomean():
     rows = summarize_baselines.summarize_records(
         [
@@ -634,6 +663,7 @@ def test_summarize_baselines_cli_writes_markdown_and_json(tmp_path):
 
 def _args(tmp_path: Path, baselines, **overrides):
     values = {
+        "mode": "benchmark",
         "baselines": baselines,
         "model": "toy_model",
         "seq_len": 8,
@@ -645,7 +675,6 @@ def _args(tmp_path: Path, baselines, **overrides):
         "repeat": 2,
         "torch_compile_mode": "default",
         "kernmorph_root": tmp_path / "kernmorph" / "candidates",
-        "expert_root": tmp_path / "expert" / "candidates",
         "flex_attention_root": tmp_path / "flex_attention" / "candidates",
         "qimeng_attention_root": tmp_path / "qimeng_attention" / "candidates",
         "qimeng_attention_provider": "gpt5",
@@ -660,13 +689,13 @@ def _args(tmp_path: Path, baselines, **overrides):
 
 
 def _patch_common_runner_deps(monkeypatch):
-    monkeypatch.setattr(run_baselines, "load_task_spec", lambda task: {"id": task})
-    monkeypatch.setattr(run_baselines, "require_torch", lambda: _FakeTorch())
-    monkeypatch.setattr(run_baselines, "load_model_config", lambda model: {"id": model})
-    monkeypatch.setattr(run_baselines, "pick_device", lambda device, allow_cpu: "cpu")
-    monkeypatch.setattr(run_baselines, "load_inputs", lambda task: _make_inputs)
-    monkeypatch.setattr(run_baselines, "load_metrics", lambda task: _Metrics())
-    monkeypatch.setattr(run_baselines, "load_reference", lambda task: (lambda x: x))
+    monkeypatch.setattr(runner, "load_task_spec", lambda task: {"id": task})
+    monkeypatch.setattr(runner, "require_torch", lambda: _FakeTorch())
+    monkeypatch.setattr(runner, "load_model_config", lambda model: {"id": model})
+    monkeypatch.setattr(runner, "pick_device", lambda device, allow_cpu: "cpu")
+    monkeypatch.setattr(runner, "load_inputs", lambda task: _make_inputs)
+    monkeypatch.setattr(runner, "load_metrics", lambda task: _Metrics())
+    monkeypatch.setattr(runner, "load_reference", lambda task: (lambda x: x))
 
 
 def _make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):

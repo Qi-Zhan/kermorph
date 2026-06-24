@@ -55,7 +55,7 @@ uv sync
 Run commands through the uv-managed environment:
 
 ```bash
-uv run python benchmarks/runners/run_correctness.py --help
+uv run python benchmarks/runners/run.py --help
 ```
 
 ## Correctness
@@ -69,60 +69,55 @@ vs.
 benchmarks/tasks/<task>/reference.py
 ```
 
-Pass the generated implementation as `module:function`:
+Use `run.py --mode correctness` to check one or more baselines across the
+paper-style task/model/shape grid:
 
 ```bash
-uv run python benchmarks/runners/run_correctness.py \
-  --task prefix_lm \
-  --model llama2_7b \
-  --seq-len 1024 \
+uv run python benchmarks/runners/run.py \
+  --mode correctness \
+  --tasks prefix_lm \
+  --models llama2_7b \
+  --seq-lens 1024 \
   --dtype bf16 \
-  --candidate path.to.generated_prefix_lm:attention
+  --baselines kernmorph
 ```
 
 ## Benchmarking
 
-Benchmarking records task-local timing metrics.
+Benchmarking uses the same runner with `--mode benchmark`. The canonical paper
+comparison is just a baseline list:
 
 ```bash
-uv run python benchmarks/runners/run_benchmark.py \
-  --task causal \
-  --model llama2_7b \
-  --seq-len 1024 \
+uv run python benchmarks/runners/run.py \
+  --mode benchmark \
+  --tasks causal \
+  --models llama2_7b \
+  --seq-lens 1024 \
   --dtype bf16 \
-  --candidate path.to.generated_causal:attention \
+  --baselines pytorch_eager torch_compile kernmorph \
   --output results/performance.jsonl
 ```
 
-Use `run_all.py` to sweep the paper-style model and sequence-length grid.
-
-## Baselines
-
-Use `run_baselines.py` to benchmark multiple paper baselines for one
-task/configuration:
+The same command sweeps all tasks, models, and sequence lengths:
 
 ```bash
-uv run python benchmarks/runners/run_baselines.py \
-  --task causal \
-  --baselines pytorch_eager torch_compile flex_attention qimeng_attention vanilla_llm kernmorph \
-  --model llama2_7b \
-  --seq-len 1024 \
-  --dtype bf16 \
-  --output results/baselines_a100.jsonl
-```
-
-Use `run_baseline_sweep.py` for paper-style sweeps:
-
-```bash
-uv run python benchmarks/runners/run_baseline_sweep.py \
-  --tasks causal prefix_lm \
+uv run python benchmarks/runners/run.py \
+  --mode benchmark \
+  --tasks all \
   --models all \
   --seq-lens all \
   --baselines pytorch_eager torch_compile flex_attention qimeng_attention vanilla_llm kernmorph \
   --dtype bf16 \
+  --continue-on-error \
   --output results/baselines_a100.jsonl \
   --table-output results/baselines_a100.md
 ```
+
+## Baselines
+
+The runner has one row per baseline/configuration. Built-in baselines include
+`pytorch_eager`, `torch_compile`, `flex_attention`, `qimeng_attention`,
+`vanilla_llm`, `react_llm`, and `kernmorph`.
 
 After a sweep, summarize the JSONL into one row per baseline:
 
@@ -165,8 +160,25 @@ uv run python benchmarks/runners/render_vanilla_llm_prompt.py \
 
 The command writes to
 `baselines/vanilla_llm/prompts/<provider>/<task>/prompt_XX.txt` by default.
-After saving an LLM response under `generation_results/`, materialize the
-runnable candidate without rerunning generation:
+Generate raw LLM responses with an OpenAI-compatible endpoint:
+
+```bash
+uv run python benchmarks/runners/generate_llm_response.py \
+  --baseline vanilla_llm \
+  --task prefix_lm \
+  --provider gpt5 \
+  --sample 0 \
+  --materialize
+```
+
+By default the generator reads `OPENAI_MODEL`, `OPENAI_BASE_URL`, and
+`OPENAI_API_KEY`; when those are absent, it falls back to the local Codex
+`~/.codex/config.toml` and `~/.codex/auth.json` OpenAI-compatible settings. It
+saves the raw response under `generation_results/` and, with `--materialize`,
+writes the runnable candidate under `candidates/`.
+
+After manually saving an LLM response under `generation_results/`, materialize
+the runnable candidate without rerunning generation:
 
 ```bash
 uv run python benchmarks/runners/materialize_llm_candidate.py \
@@ -191,7 +203,7 @@ The command reads
 and writes
 `baselines/vanilla_llm/candidates/<provider>/<task>/candidate_XX.py` by default.
 
-`flex_attention`, `expert`, and `kernmorph` use task-local candidate files under
+`flex_attention` and `kernmorph` use task-local candidate files under
 their respective `candidates/` roots when available; otherwise the runner records
 `missing` or `unsupported` instead of failing the sweep.
 FlexAttention adapters are provided for the softmax-attention variants under
@@ -213,8 +225,8 @@ embedding_position_pool
 stencil_boundary_relu
 ```
 
-The matmul, softmax, grouped GEMM, and block-scaled matmul sources come from
-Triton official tutorials. RMSNorm, embedding, and stencil use task-local Triton
+The matmul, softmax, and grouped GEMM sources come from Triton official
+tutorials. Quantized GEMM, RMSNorm, embedding, and stencil use task-local Triton
 source programs because there is no direct official tutorial with the same
 semantic variant.
 

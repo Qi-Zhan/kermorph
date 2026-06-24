@@ -3,7 +3,7 @@
 This file records the provenance of the benchmark `source.py` programs as they
 exist in this repository snapshot.
 
-Current verified upstream snapshot:
+Current verified upstream snapshot for tutorial-derived source programs:
 
 - Triton repository: `triton-lang/triton`
 - Triton tag: `v3.4.0`
@@ -76,7 +76,7 @@ These tasks reuse the same benchmark shape outside attention.
 | `matmul_bias_gelu` | `python/tutorials/03-matrix-multiplication.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(a, b, bias, params)` wrapper with local dtype restoration and benchmark-specific entrypoint. |
 | `softmax_masked_log` | `python/tutorials/02-fused-softmax.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(x, mask, params)` wrapper with task-local masked-log semantics in `reference.py`. |
 | `moe_grouped_gemm_gate` | `python/tutorials/08-grouped-gemm.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, upstream file already carries an NVIDIA MIT-style header | `run_kernmorph_source(x, expert_weight, expert_bias, expert_ids, gate, params)` wrapper and benchmark-local routing contract. |
-| `quant_gemm_per_channel` | `python/tutorials/10-block-scaled-matmul.py` | Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`, Triton MIT-style `LICENSE` | `run_kernmorph_source(a, qweight, scales, zero_points, bias, params)` wrapper with local quantization inputs and output handling. |
+| `quant_gemm_per_channel` | Task-local W8A16 per-channel quantized GEMM source program | No external tutorial source in this repository | Authored in-repo as a benchmark source kernel. It uses a standard tiled Triton GEMM structure with int8 weights and per-output-channel scales, but it is not copied from Triton's block-scaled matmul tutorial. |
 | `rmsnorm_residual_affine` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |
 | `embedding_position_pool` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |
 | `stencil_boundary_relu` | Task-local Triton source program | No external tutorial source in this repository | Authored in-repo as a benchmark-specific kernel. |

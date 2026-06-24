@@ -50,12 +50,6 @@ BUILTIN_BASELINES: dict[str, BaselineSpec] = {
         kind="llm",
         description="LLM-generated attention kernels stored as external candidate files.",
     ),
-    "expert": BaselineSpec(
-        id="expert",
-        display_name="Expert Triton",
-        kind="expert",
-        description="Hand-written or library target implementation stored as an external candidate.",
-    ),
     "react_llm": BaselineSpec(
         id="react_llm",
         display_name="GPT-5 + ReAct",

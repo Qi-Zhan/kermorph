@@ -3,8 +3,8 @@ SPEC = {
     "family": "quantized_gemm",
     "description": "Int8 weight GEMM with per-output-channel scale, zero point, bias, and ReLU.",
     "source": {
-        "kind": "official_triton_tutorial",
-        "url": "https://triton-lang.org/main/getting-started/tutorials/10-block-scaled-matmul.html",
+        "kind": "task_local_triton_source",
+        "url": None,
     },
     "operation": {
         "type": "int8_weight_gemm",

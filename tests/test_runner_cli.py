@@ -4,23 +4,25 @@ import sys
 from pathlib import Path
 
 from benchmarks.lib.imports import load_callable
-from benchmarks.runners.run_all import _markdown_table
+from benchmarks.runners.run import _markdown_table
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_run_all_reports_missing_default_candidate(tmp_path):
+def test_runner_reports_missing_default_candidate(tmp_path):
     output = tmp_path / "missing.jsonl"
     candidate_root = tmp_path / "missing-candidates"
     result = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "benchmarks" / "runners" / "run_all.py"),
+            str(ROOT / "benchmarks" / "runners" / "run.py"),
             "--mode",
             "correctness",
             "--tasks",
             "causal",
+            "--baselines",
+            "kernmorph",
             "--models",
             "llama2_7b",
             "--seq-lens",
@@ -29,7 +31,7 @@ def test_run_all_reports_missing_default_candidate(tmp_path):
             "fp16",
             "--device",
             "cuda",
-            "--candidate-root",
+            "--kernmorph-root",
             str(candidate_root),
             "--output",
             str(output),
@@ -43,25 +45,28 @@ def test_run_all_reports_missing_default_candidate(tmp_path):
     assert result.returncode == 0
     record = json.loads(result.stdout)
     assert record["status"] == "missing"
+    assert record["baseline"] == "kernmorph"
     assert record["task"] == "causal"
     assert record["candidate"] == f"{candidate_root / 'causal' / 'candidate.py'}:generated_kernel"
     assert record["candidate_path"] == str(candidate_root / "causal" / "candidate.py")
     assert output.read_text(encoding="utf-8").strip() == result.stdout.strip()
 
 
-def test_run_all_benchmark_writes_missing_records_and_table(tmp_path):
+def test_runner_benchmark_writes_missing_records_and_table(tmp_path):
     json_output = tmp_path / "benchmark.jsonl"
     table_output = tmp_path / "benchmark.md"
     candidate_root = tmp_path / "missing-candidates"
     result = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "benchmarks" / "runners" / "run_all.py"),
+            str(ROOT / "benchmarks" / "runners" / "run.py"),
             "--mode",
             "benchmark",
             "--tasks",
             "causal",
             "relu_attention",
+            "--baselines",
+            "kernmorph",
             "--models",
             "llama2_7b",
             "--seq-lens",
@@ -70,7 +75,7 @@ def test_run_all_benchmark_writes_missing_records_and_table(tmp_path):
             "fp16",
             "--device",
             "cuda",
-            "--candidate-root",
+            "--kernmorph-root",
             str(candidate_root),
             "--output",
             str(json_output),
@@ -91,20 +96,22 @@ def test_run_all_benchmark_writes_missing_records_and_table(tmp_path):
     assert records[1]["task"] == "relu_attention"
     table = table_output.read_text(encoding="utf-8")
     assert "| status" in table
-    assert "missing generated candidate" in table
+    assert "missing KernMorph candidate" in table
     assert all(str(candidate_root) in record["candidate_path"] for record in records)
 
 
-def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
+def test_runner_benchmark_seq_lens_all_uses_shape_config(tmp_path):
     json_output = tmp_path / "all-seq.jsonl"
     result = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "benchmarks" / "runners" / "run_all.py"),
+            str(ROOT / "benchmarks" / "runners" / "run.py"),
             "--mode",
             "benchmark",
             "--tasks",
             "causal",
+            "--baselines",
+            "kernmorph",
             "--models",
             "llama2_7b",
             "--seq-lens",
@@ -113,7 +120,7 @@ def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
             "fp16",
             "--device",
             "cuda",
-            "--candidate-root",
+            "--kernmorph-root",
             str(tmp_path / "missing-candidates"),
             "--output",
             str(json_output),
@@ -128,7 +135,7 @@ def test_run_all_benchmark_seq_lens_all_uses_shape_config(tmp_path):
     records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
     assert [record["seq_len"] for record in records] == [1024, 2048, 4096, 8192]
     assert {record["status"] for record in records} == {"missing"}
-    assert {record["reason"] for record in records} == {"missing generated candidate"}
+    assert {record["reason"] for record in records} == {"missing KernMorph candidate"}
 
 
 def test_load_callable_accepts_candidate_file_path(tmp_path):
@@ -151,22 +158,18 @@ def test_markdown_table_includes_torch_compile_columns():
         [
             {
                 "status": "ok",
+                "baseline_display": "KernMorph",
                 "task": "causal",
                 "model": "llama2_7b",
                 "seq_len": 128,
                 "dtype": "bf16",
-                "candidate_latency_ms": 1.0,
-                "reference_latency_ms": 4.0,
-                "torch_compile_latency_ms": 2.0,
-                "speedup": 4.0,
-                "torch_compile_speedup": 2.0,
-                "candidate_vs_torch_compile_speedup": 2.0,
-                "torch_compile_status": "ok",
+                "latency_ms": 1.0,
+                "speedup_vs_pytorch": 4.0,
             }
         ]
     )
 
-    assert "torch_compile_ms" in table
-    assert "torch_compile_speedup" in table
-    assert "candidate_vs_compile" in table
-    assert "2" in table
+    assert "baseline" in table
+    assert "speedup_vs_pytorch" in table
+    assert "KernMorph" in table
+    assert "4" in table
