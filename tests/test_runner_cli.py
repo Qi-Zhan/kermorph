@@ -133,9 +133,50 @@ def test_runner_benchmark_seq_lens_all_uses_shape_config(tmp_path):
 
     assert result.returncode == 0
     records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
-    assert [record["seq_len"] for record in records] == [1024, 2048, 4096, 8192]
+    assert [record["seq_len"] for record in records] == [1024, 2048, 4096]
     assert {record["status"] for record in records} == {"missing"}
     assert {record["reason"] for record in records} == {"missing KernMorph candidate"}
+
+
+def test_runner_writes_timeout_record_for_subprocess_baseline(tmp_path):
+    json_output = tmp_path / "timeout.jsonl"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "benchmarks" / "runners" / "run.py"),
+            "--mode",
+            "benchmark",
+            "--tasks",
+            "causal",
+            "--baselines",
+            "pytorch_eager",
+            "--models",
+            "llama2_7b",
+            "--seq-lens",
+            "128",
+            "--dtype",
+            "fp16",
+            "--device",
+            "cpu",
+            "--allow-cpu",
+            "--baseline-timeout-seconds",
+            "0.001",
+            "--output",
+            str(json_output),
+        ],
+        cwd=ROOT,
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+    assert result.returncode == 1
+    records = [json.loads(line) for line in json_output.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["baseline"] == "pytorch_eager"
+    assert records[0]["status"] == "error"
+    assert records[0]["failure_kind"] == "timeout"
+    assert "timed out" in records[0]["reason"]
 
 
 def test_load_callable_accepts_candidate_file_path(tmp_path):

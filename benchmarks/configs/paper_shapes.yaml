@@ -2,8 +2,6 @@ seq_lens:
   - 1024
   - 2048
   - 4096
-  - 8192
 total_tokens_per_batch: 16384
-default_dtype: bf16
+default_dtype: fp16
 default_seed: 17
-

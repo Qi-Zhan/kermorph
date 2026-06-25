@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -22,7 +24,14 @@ from benchmarks.lib.baselines import (  # noqa: E402
     sampled_candidate_paths,
     task_candidate_path,
 )
-from benchmarks.lib.config import list_tasks, load_model_config, load_models, load_task_spec, resolve_items  # noqa: E402
+from benchmarks.lib.config import (  # noqa: E402
+    list_tasks,
+    load_model_config,
+    load_models,
+    load_shape_config,
+    load_task_spec,
+    resolve_items,
+)
 from benchmarks.lib.deps import require_torch  # noqa: E402
 from benchmarks.lib.imports import load_callable  # noqa: E402
 from benchmarks.lib.runtime import pick_device, unwrap_output  # noqa: E402
@@ -108,6 +117,8 @@ def _failure_kind(status: Any, reason: Any) -> str:
         return "skipped"
     if _reason_is_oom(reason):
         return "oom"
+    if reason is not None and "timed out" in str(reason).lower():
+        return "timeout"
     if status == "correctness_failed":
         return "numerical"
     return "runtime"
@@ -115,6 +126,8 @@ def _failure_kind(status: Any, reason: Any) -> str:
 
 def _annotate_failure_kind(record: dict[str, Any]) -> dict[str, Any]:
     annotated = dict(record)
+    if annotated.get("failure_kind") == "timeout":
+        return annotated
     attempts = annotated.get("attempts")
     if isinstance(attempts, list):
         annotated_attempts = [
@@ -485,37 +498,173 @@ def run_one(args, task: str) -> list[dict[str, Any]]:
 
     records: list[dict[str, Any]] = []
     for baseline in baselines:
-        runner = BASELINE_RUNNERS[baseline.id]
-        record = runner(torch, args, task, device, reference, inputs, metrics, baseline)
-        records.append(_annotate_failure_kind(record))
+        records.append(run_baseline_once(args, task, baseline, torch, device, reference, inputs, metrics))
     return records
+
+
+def run_baseline_once(
+    args,
+    task: str,
+    baseline: BaselineSpec,
+    torch,
+    device: str,
+    reference: Callable,
+    inputs: tuple[Any, ...],
+    metrics,
+) -> dict[str, Any]:
+    runner = BASELINE_RUNNERS[baseline.id]
+    record = runner(torch, args, task, device, reference, inputs, metrics, baseline)
+    return _annotate_failure_kind(record)
+
+
+def run_one_baseline(args, task: str, baseline: BaselineSpec) -> dict[str, Any]:
+    task_spec = load_task_spec(task)
+    if args.mode == "benchmark" and not bool(task_spec.get("benchmark", {}).get("speedup", True)):
+        return _annotate_failure_kind(
+            {
+                **_base_record(args, baseline, task, args.device),
+                "status": "skipped",
+                "reason": "task does not report speedup",
+            }
+        )
+
+    torch = require_torch()
+    model_config = load_model_config(args.model)
+    device = pick_device(args.device, args.allow_cpu)
+    make_inputs = load_inputs(task)
+    inputs = make_inputs(task_spec, model_config, args.seq_len, args.dtype, device, args.seed)
+    metrics = load_metrics(task)
+    reference = load_reference(task)
+    return run_baseline_once(args, task, baseline, torch, device, reference, inputs, metrics)
+
+
+def timeout_record(args, task: str, baseline: BaselineSpec, seconds: float) -> dict[str, Any]:
+    return _annotate_failure_kind(
+        {
+            **_base_record(args, baseline, task, args.device),
+            "status": "error",
+            "failure_kind": "timeout",
+            "reason": f"baseline timed out after {seconds:g}s",
+        }
+    )
+
+
+def _single_baseline_command(args, task: str, model: str, seq_len: int, baseline: BaselineSpec) -> list[str]:
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--mode",
+        args.mode,
+        "--tasks",
+        task,
+        "--models",
+        model,
+        "--seq-lens",
+        str(seq_len),
+        "--baselines",
+        baseline.id,
+        "--dtype",
+        args.dtype,
+        "--device",
+        args.device,
+        "--seed",
+        str(args.seed),
+        "--warmup",
+        str(args.warmup),
+        "--repeat",
+        str(args.repeat),
+        "--torch-compile-mode",
+        args.torch_compile_mode,
+        "--kernmorph-root",
+        str(args.kernmorph_root),
+        "--flex-attention-root",
+        str(args.flex_attention_root),
+        "--qimeng-attention-root",
+        str(args.qimeng_attention_root),
+        "--qimeng-attention-provider",
+        args.qimeng_attention_provider,
+        "--vanilla-llm-root",
+        str(args.vanilla_llm_root),
+        "--vanilla-llm-provider",
+        args.vanilla_llm_provider,
+        "--react-llm-root",
+        str(args.react_llm_root),
+        "--react-llm-provider",
+        args.react_llm_provider,
+        "--best-of-k",
+        str(args.best_of_k),
+        "--single-baseline",
+    ]
+    if args.allow_cpu:
+        command.append("--allow-cpu")
+    return command
+
+
+def _run_baseline_subprocess(args, point, baseline: BaselineSpec) -> dict[str, Any]:
+    timeout_seconds = float(args.baseline_timeout_seconds)
+    command = _single_baseline_command(args, point.task, point.model, point.seq_len, baseline)
+    try:
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return timeout_record(args, point.task, baseline, timeout_seconds)
+
+    records = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    if records:
+        return _annotate_failure_kind(records[-1])
+
+    reason = result.stderr.strip() or result.stdout.strip() or f"baseline subprocess exited with code {result.returncode}"
+    return _annotate_failure_kind(
+        {
+            **_base_record(args, baseline, point.task, args.device),
+            "status": "error",
+            "reason": reason,
+        }
+    )
 
 
 def run_sweep(args) -> list[dict[str, Any]]:
     task_names = resolve_items(args.tasks, list_tasks())
     model_names = resolve_items(args.models, sorted(load_models()))
     seq_lens = resolve_seq_lens(args.seq_lens)
+    baselines = resolve_baselines(args.baselines)
     records: list[dict[str, Any]] = []
 
     for point in iter_sweep_points(task_names, model_names, seq_lens):
         args.task = point.task
         args.model = point.model
         args.seq_len = point.seq_len
-        try:
-            point_records = run_one(args, point.task)
-        except Exception as exc:  # noqa: BLE001 - sweeps should report the failing point.
-            point_records = [
-                {
-                    "mode": args.mode,
-                    "status": "error",
-                    "task": point.task,
-                    "model": point.model,
-                    "seq_len": point.seq_len,
-                    "dtype": args.dtype,
-                    "device": args.device,
-                    "reason": str(exc),
-                }
-            ]
+        if getattr(args, "baseline_timeout_seconds", 0) and not getattr(args, "single_baseline", False):
+            point_records = [_run_baseline_subprocess(args, point, baseline) for baseline in baselines]
+        else:
+            try:
+                point_records = run_one(args, point.task)
+            except Exception as exc:  # noqa: BLE001 - sweeps should report the failing point.
+                point_records = [
+                    {
+                        "mode": args.mode,
+                        "status": "error",
+                        "task": point.task,
+                        "model": point.model,
+                        "seq_len": point.seq_len,
+                        "dtype": args.dtype,
+                        "device": args.device,
+                        "reason": str(exc),
+                    }
+                ]
 
         for record in point_records:
             record = _annotate_failure_kind(record)
@@ -564,12 +713,13 @@ def _markdown_table(records: list[dict[str, Any]]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run correctness and benchmark sweeps for all evaluation baselines.")
+    default_dtype = str(load_shape_config().get("default_dtype", "fp16"))
     parser.add_argument("--mode", choices=["correctness", "benchmark"], default="benchmark")
     parser.add_argument("--tasks", nargs="+", default=["all"])
     parser.add_argument("--models", nargs="+", default=["all"])
     parser.add_argument("--seq-lens", nargs="+", default=None)
     parser.add_argument("--baselines", nargs="+", default=DEFAULT_BASELINES)
-    parser.add_argument("--dtype", default="bf16", choices=["fp16", "bf16", "fp32"])
+    parser.add_argument("--dtype", default=default_dtype, choices=["fp16", "bf16", "fp32"])
     parser.add_argument("--device", default="auto")
     parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument("--seed", type=int, default=17)
@@ -588,7 +738,18 @@ def main() -> int:
     parser.add_argument("--output", default=None)
     parser.add_argument("--table-output", default=None)
     parser.add_argument("--continue-on-error", action="store_true")
+    parser.add_argument("--baseline-timeout-seconds", type=float, default=0.0)
+    parser.add_argument("--single-baseline", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.single_baseline:
+        baseline = resolve_baselines(args.baselines)[0]
+        args.task = resolve_items(args.tasks, list_tasks())[0]
+        args.model = resolve_items(args.models, sorted(load_models()))[0]
+        args.seq_len = resolve_seq_lens(args.seq_lens)[0]
+        record = run_one_baseline(args, args.task, baseline)
+        write_record(record, args.output)
+        return 0 if record.get("status") in PASS_THROUGH_STATUSES else 1
 
     records = run_sweep(args)
     write_table(records, args.table_output, _markdown_table)
