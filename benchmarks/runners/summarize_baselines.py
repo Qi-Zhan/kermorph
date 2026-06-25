@@ -54,12 +54,6 @@ def _as_positive_float(value: Any) -> float | None:
     return number
 
 
-def _geomean(values: list[float]) -> float | None:
-    if not values:
-        return None
-    return float(math.exp(sum(math.log(value) for value in values) / len(values)))
-
-
 def _format_number(value: Any) -> str:
     if value is None:
         return ""
@@ -88,13 +82,6 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         group = grouped[baseline]
         display = next((record.get("baseline_display") for record in group if record.get("baseline_display")), baseline)
         statuses = Counter(str(record.get("status", "unknown")) for record in group)
-        speedups = [
-            value
-            for record in group
-            if record.get("status") == "ok"
-            for value in [_as_positive_float(record.get("speedup_vs_pytorch"))]
-            if value is not None
-        ]
         latencies = [
             value
             for record in group
@@ -133,9 +120,6 @@ def summarize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "failed": failed,
                 "evaluated": evaluated,
                 "pass_rate": statuses.get("ok", 0) / evaluated if evaluated else None,
-                "speedup_count": len(speedups),
-                "geomean_speedup_vs_pytorch": _geomean(speedups),
-                "best_speedup_vs_pytorch": max(speedups) if speedups else None,
                 "median_latency_ms": float(statistics.median(latencies)) if latencies else None,
                 "status_counts": dict(sorted(statuses.items())),
                 "sampled_configs": len(attempts_by_record),
@@ -179,10 +163,7 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
         "pass@10",
         "sample_ok",
         "sample_attempts",
-        "speedups",
-        "geomean_speedup_vs_pytorch",
         "median_latency_ms",
-        "best_speedup_vs_pytorch",
     ]
     table_rows = [columns, ["---"] * len(columns)]
     for row in rows:
@@ -201,10 +182,7 @@ def render_markdown(rows: list[dict[str, Any]]) -> str:
                 _format_ratio(row.get("pass_at_10")),
                 str(row.get("sample_ok", "")),
                 str(row.get("sample_attempts", "")),
-                str(row.get("speedup_count", "")),
-                _format_number(row.get("geomean_speedup_vs_pytorch")),
                 _format_number(row.get("median_latency_ms")),
-                _format_number(row.get("best_speedup_vs_pytorch")),
             ]
         )
     widths = [max(len(row[index]) for row in table_rows) for index in range(len(columns))]

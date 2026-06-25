@@ -230,12 +230,36 @@ class KernelArgument:
 
 
 @dataclass(frozen=True)
+class LoopDomainRefinement:
+    """A source loop bound replacement derived from tile-domain analysis."""
+
+    loop_node_id: SourceNodeId
+    new_lo: py_ast.expr | None = None
+    new_hi: py_ast.expr | None = None
+    new_step: py_ast.expr | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"loop_node_id": self.loop_node_id}
+        if self.new_lo is not None:
+            result["new_lo"] = _unparse_fragment_node(self.new_lo)
+        if self.new_hi is not None:
+            result["new_hi"] = _unparse_fragment_node(self.new_hi)
+        if self.new_step is not None:
+            result["new_step"] = _unparse_fragment_node(self.new_step)
+        if self.metadata:
+            result["metadata"] = dict(self.metadata)
+        return result
+
+
+@dataclass(frozen=True)
 class SynthesisPatch:
     """Semantic delta splices plus strategy metadata."""
 
     splices: tuple[DeltaSplice, ...]
     helper_functions: tuple[py_ast.FunctionDef | py_ast.AsyncFunctionDef, ...] = ()
     kernel_arguments: tuple[KernelArgument, ...] = ()
+    loop_refinements: tuple[LoopDomainRefinement, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
@@ -243,6 +267,7 @@ class SynthesisPatch:
             "splices": [splice.summary() for splice in self.splices],
             "helper_functions": [function.name for function in self.helper_functions],
             "kernel_arguments": [argument.summary() for argument in self.kernel_arguments],
+            "loop_refinements": [refinement.summary() for refinement in self.loop_refinements],
             "metadata": dict(self.metadata),
         }
 
@@ -619,6 +644,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         self.kernel_arguments: dict[str, list[KernelArgument]] = {}
         for argument in patch.kernel_arguments:
             self.kernel_arguments.setdefault(argument.kernel_name, []).append(argument)
+        self.loop_refinements: dict[SourceNodeId, LoopDomainRefinement] = {}
+        for refinement in patch.loop_refinements:
+            if refinement.loop_node_id in self.loop_refinements:
+                raise ValueError(f"duplicate loop refinement for {refinement.loop_node_id}")
+            self.loop_refinements[refinement.loop_node_id] = refinement
         self.scope_stack: list[set[str]] = []
         self.function_stack: list[str] = []
         self.triton_function_names: set[str] = set()
@@ -730,8 +760,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         return node
 
     def visit_For(self, node: py_ast.For):
+        node_id = get_source_node_id(node)
         node.target = self.visit(node.target)
         node.iter = self.visit(node.iter)
+        if node_id is not None and node_id in self.loop_refinements:
+            node.iter = self._apply_loop_refinement(node.iter, self.loop_refinements[node_id])
         node.body = self._visit_stmt_list(node.body)
         node.orelse = self._visit_stmt_list(node.orelse)
         return node
@@ -836,6 +869,47 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 instantiated = binder.visit(copy.deepcopy(stmt))
                 statements.append(py_ast.copy_location(instantiated, anchor))
         return statements
+
+    def _apply_loop_refinement(
+        self,
+        iter_node: py_ast.expr,
+        refinement: LoopDomainRefinement,
+    ) -> py_ast.expr:
+        if not isinstance(iter_node, py_ast.Call) or _call_name(iter_node.func) not in {"tl.range", "range"}:
+            raise ValueError(f"loop refinement target is not a range-like call: {refinement.loop_node_id}")
+        args = list(iter_node.args)
+        if not args:
+            raise ValueError(f"loop refinement target has no positional bounds: {refinement.loop_node_id}")
+
+        if refinement.new_lo is not None:
+            new_lo = copy.deepcopy(refinement.new_lo)
+            if len(args) == 1:
+                args = [new_lo, args[0]]
+            else:
+                args[0] = new_lo
+
+        if refinement.new_hi is not None:
+            new_hi = copy.deepcopy(refinement.new_hi)
+            if len(args) == 1:
+                args[0] = new_hi
+            else:
+                args[1] = new_hi
+
+        if refinement.new_step is not None:
+            new_step = copy.deepcopy(refinement.new_step)
+            if len(args) == 1:
+                args = [py_ast.Constant(value=0), args[0], new_step]
+            elif len(args) == 2:
+                args.append(new_step)
+            else:
+                args[2] = new_step
+
+        refined = py_ast.Call(
+            func=iter_node.func,
+            args=args,
+            keywords=iter_node.keywords,
+        )
+        return py_ast.copy_location(refined, iter_node)
 
     def _replacement_expr(self, node: py_ast.AST) -> py_ast.expr | None:
         if not isinstance(node, py_ast.expr):

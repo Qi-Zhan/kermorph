@@ -123,7 +123,7 @@ def test_benchmark_times_only_after_correctness_passes(monkeypatch, tmp_path):
     assert [record["baseline"] for record in records] == ["pytorch_eager", "kernmorph"]
     assert all(record["status"] == "ok" for record in records)
     assert all(record["latency_ms"] == 2.0 for record in records)
-    assert all(record["speedup_vs_pytorch"] == 1.0 for record in records)
+    assert all("speedup_vs_pytorch" not in record for record in records)
 
 
 def test_correctness_mode_returns_json_record_for_candidate_errors(monkeypatch, tmp_path):
@@ -141,6 +141,30 @@ def test_correctness_mode_returns_json_record_for_candidate_errors(monkeypatch, 
     assert records[0]["status"] == "correctness_error"
     assert records[0]["reason"] == "candidate exploded"
     assert records[0]["task"] == "toy"
+
+
+def test_error_records_get_failure_kind_runtime(monkeypatch, tmp_path):
+    args = _args(tmp_path, baselines=["kernmorph"])
+    _write_candidate(args.kernmorph_root, "toy")
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "load_callable", lambda candidate: lambda x: (_ for _ in ()).throw(RuntimeError("boom")))
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "correctness_error"
+    assert records[0]["failure_kind"] == "runtime"
+
+
+def test_error_records_get_failure_kind_oom(monkeypatch, tmp_path):
+    args = _args(tmp_path, baselines=["kernmorph"])
+    _write_candidate(args.kernmorph_root, "toy")
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "load_callable", lambda candidate: lambda x: (_ for _ in ()).throw(RuntimeError("CUDA out of memory. Tried to allocate 8.00 GiB")))
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "correctness_error"
+    assert records[0]["failure_kind"] == "oom"
 
 
 def _args(tmp_path, mode="benchmark", baselines=None, device="cpu"):

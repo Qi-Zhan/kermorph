@@ -172,8 +172,9 @@ def test_runner_selects_fastest_correct_vanilla_llm_candidate(monkeypatch, tmp_p
     assert records[1]["selected_sample"] == "candidate_01"
     assert records[1]["selection"] == "best_of_2"
     assert records[1]["latency_ms"] == 2.5
-    assert records[1]["speedup_vs_pytorch"] == 4.0
+    assert "speedup_vs_pytorch" not in records[1]
     assert len(records[1]["attempts"]) == 2
+    assert records[1]["failure_kind"] == "none"
 
 
 def test_runner_records_actual_candidate_filename_as_sample(monkeypatch, tmp_path):
@@ -192,6 +193,59 @@ def test_runner_records_actual_candidate_filename_as_sample(monkeypatch, tmp_pat
 
     assert records[1]["selected_sample"] == "candidate_03"
     assert records[1]["attempts"][0]["sample"] == "candidate_03"
+
+
+def test_runner_marks_sampled_candidate_oom_failure_kind(monkeypatch, tmp_path):
+    candidate_root = tmp_path / "vanilla_llm" / "candidates"
+    task_dir = candidate_root / "gpt5" / "causal"
+    task_dir.mkdir(parents=True)
+    candidate = task_dir / "candidate_00.py"
+    candidate.write_text("def generated_kernel(x):\n    return x\n", encoding="utf-8")
+    args = _args(tmp_path, baselines=["vanilla_llm"], vanilla_llm_root=candidate_root)
+    _patch_common_runner_deps(monkeypatch)
+
+    def fail_with_oom(_path):
+        def candidate_fn(_x):
+            raise RuntimeError("CUDA out of memory. Tried to allocate 8.00 GiB")
+
+        return candidate_fn
+
+    monkeypatch.setattr(runner, "load_callable", fail_with_oom)
+
+    records = runner.run_one(args, "causal")
+
+    assert records[0]["status"] == "error"
+    assert records[0]["failure_kind"] == "oom"
+    assert records[0]["attempts"][0]["failure_kind"] == "oom"
+
+
+def test_runner_keeps_selected_llm_success_failure_kind_none(monkeypatch, tmp_path):
+    candidate_root = tmp_path / "vanilla_llm" / "candidates"
+    task_dir = candidate_root / "gpt5" / "causal"
+    task_dir.mkdir(parents=True)
+    bad = task_dir / "candidate_00.py"
+    good = task_dir / "candidate_01.py"
+    bad.write_text("def generated_kernel(x):\n    return x\n", encoding="utf-8")
+    good.write_text("def generated_kernel(x):\n    return x\n", encoding="utf-8")
+    args = _args(tmp_path, baselines=["vanilla_llm"], vanilla_llm_root=candidate_root)
+    _patch_common_runner_deps(monkeypatch)
+
+    def fake_load_callable(path):
+        if str(bad) in path:
+            return lambda x: (_ for _ in ()).throw(RuntimeError("compiler failed"))
+        if str(good) in path:
+            return lambda x: x
+        raise AssertionError(path)
+
+    monkeypatch.setattr(runner, "load_callable", fake_load_callable)
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: 2.0)
+
+    records = runner.run_one(args, "causal")
+
+    assert records[0]["status"] == "ok"
+    assert records[0]["failure_kind"] == "none"
+    assert records[0]["selected_sample"] == "candidate_01"
+    assert [attempt["failure_kind"] for attempt in records[0]["attempts"]] == ["runtime", "none"]
 
 
 def test_runner_flex_attention_unsupported_record(monkeypatch, tmp_path):
@@ -215,6 +269,7 @@ def test_runner_flex_attention_unsupported_record(monkeypatch, tmp_path):
             "repeat": 2,
             "status": "unsupported",
             "reason": "FlexAttention does not model this non-softmax attention normalization in this baseline.",
+            "failure_kind": "unsupported",
         }
     ]
 
@@ -259,7 +314,6 @@ def test_markdown_table_includes_baseline_names_and_selection():
                 "seq_len": 1024,
                 "dtype": "bf16",
                 "latency_ms": 1.25,
-                "speedup_vs_pytorch": 4.0,
                 "selected_sample": "candidate_03",
             }
         ]
@@ -267,7 +321,7 @@ def test_markdown_table_includes_baseline_names_and_selection():
 
     assert "Vanilla LLM" in table
     assert "candidate_03" in table
-    assert "speedup_vs_pytorch" in table
+    assert "latency_ms" in table
 
 
 def test_render_vanilla_llm_prompt_reads_method_inputs_only(tmp_path):
@@ -522,7 +576,7 @@ def test_generate_llm_response_saves_raw_response_and_materializes_candidate(mon
     assert candidate.read_text(encoding="utf-8") == "def generated_kernel(x):\n    return x\n"
 
 
-def test_summarize_baselines_computes_status_counts_and_geomean():
+def test_summarize_baselines_computes_status_counts_and_latency():
     rows = summarize_baselines.summarize_records(
         [
             {
@@ -530,14 +584,12 @@ def test_summarize_baselines_computes_status_counts_and_geomean():
                 "baseline_display": "Vanilla LLM",
                 "status": "ok",
                 "latency_ms": 4.0,
-                "speedup_vs_pytorch": 2.0,
             },
             {
                 "baseline": "vanilla_llm",
                 "baseline_display": "Vanilla LLM",
                 "status": "ok",
                 "latency_ms": 1.0,
-                "speedup_vs_pytorch": 8.0,
             },
             {
                 "baseline": "vanilla_llm",
@@ -556,16 +608,13 @@ def test_summarize_baselines_computes_status_counts_and_geomean():
     assert vanilla["total"] == 3
     assert vanilla["ok"] == 2
     assert vanilla["failed"] == 1
-    assert vanilla["speedup_count"] == 2
     assert vanilla["evaluated"] == 3
     assert vanilla["pass_rate"] == 2 / 3
-    assert vanilla["geomean_speedup_vs_pytorch"] == 4.0
-    assert vanilla["best_speedup_vs_pytorch"] == 8.0
     assert vanilla["median_latency_ms"] == 2.5
     table = summarize_baselines.render_markdown(rows)
     assert "Vanilla LLM" in table
     assert "FlexAttention" in table
-    assert "geomean_speedup_vs_pytorch" in table
+    assert "median_latency_ms" in table
 
 
 def test_summarize_baselines_reports_llm_pass_at_k_and_sample_stats():
@@ -621,7 +670,6 @@ def test_summarize_baselines_cli_writes_markdown_and_json(tmp_path):
                         "baseline_display": "PyTorch",
                         "status": "ok",
                         "latency_ms": 10.0,
-                        "speedup_vs_pytorch": 1.0,
                     }
                 ),
                 json.dumps(

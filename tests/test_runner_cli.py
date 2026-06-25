@@ -164,12 +164,11 @@ def test_markdown_table_includes_torch_compile_columns():
                 "seq_len": 128,
                 "dtype": "bf16",
                 "latency_ms": 1.0,
-                "speedup_vs_pytorch": 4.0,
             }
         ]
     )
 
     assert "baseline" in table
-    assert "speedup_vs_pytorch" in table
+    assert "latency_ms" in table
     assert "KernMorph" in table
-    assert "4" in table
+    assert "1" in table

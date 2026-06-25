@@ -35,6 +35,7 @@ from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
     KernelArgument,
+    LoopDomainRefinement,
     SourceCut,
     SourceNodeId,
     SourceProgram,
@@ -51,6 +52,11 @@ from kernmorph.source_ir import (
 from kernmorph.source_bindings import SourceBindingContext, build_source_binding_context
 from kernmorph.source_runtime import SourceRuntimeCaptureResult
 from kernmorph.source_values import SourceValueEdge, SourceValueGraph, build_source_value_graph
+from kernmorph.tile_domain import (
+    UnsupportedTileDomainRefinementError,
+    infer_loop_domain_refinements,
+    merge_loop_domain_refinements,
+)
 from kernmorph.triton import interpret_callable
 from kernmorph.triton.values import ValueSnapshot
 
@@ -431,27 +437,30 @@ class ProgramSynthesisLoop:
     def run(self, inputs: SynthesisInputs, function_name: str) -> "CandidateSynthesis":
         attempts: list[dict[str, Any]] = []
         candidates = self.generator.generate(inputs, function_name)
-        for index, candidate in enumerate(candidates):
-            if index >= self.config.max_candidates:
-                return CandidateSynthesis(
-                    status="unavailable",
-                    reason=f"candidate limit reached: {self.config.max_candidates}",
-                    attempts=tuple(attempts),
+        try:
+            for index, candidate in enumerate(candidates):
+                if index >= self.config.max_candidates:
+                    return CandidateSynthesis(
+                        status="unavailable",
+                        reason=f"candidate limit reached: {self.config.max_candidates}",
+                        attempts=tuple(attempts),
+                    )
+                verification = self.verifier.verify(candidate, inputs, function_name)
+                attempts.append(
+                    {
+                        "candidate": candidate.summary(),
+                        "verification": verification.summary(),
+                    }
                 )
-            verification = self.verifier.verify(candidate, inputs, function_name)
-            attempts.append(
-                {
-                    "candidate": candidate.summary(),
-                    "verification": verification.summary(),
-                }
-            )
-            if verification.passed:
-                return CandidateSynthesis(
-                    status="available",
-                    candidate_source=candidate.artifact_source or candidate.source,
-                    verification=verification.summary(),
-                    attempts=tuple(attempts),
-                )
+                if verification.passed:
+                    return CandidateSynthesis(
+                        status="available",
+                        candidate_source=candidate.artifact_source or candidate.source,
+                        verification=verification.summary(),
+                        attempts=tuple(attempts),
+                    )
+        except UnsupportedSynthesisError as exc:
+            return CandidateSynthesis(status="unavailable", reason=str(exc), attempts=tuple(attempts))
 
         reason = "candidate generator produced no candidates" if not attempts else "no candidate passed verification"
         return CandidateSynthesis(status="unavailable", reason=reason, attempts=tuple(attempts))
@@ -554,6 +563,7 @@ def enumerate_synthesis_patches(
         if not group.options:
             continue
         patch = _patch_from_selection(
+            inputs,
             (_SelectedOption(group, group.options[0]),),
             strategy="delta_helper_compiler",
         )
@@ -561,7 +571,7 @@ def enumerate_synthesis_patches(
         yielded_signatures.add(signature)
         yield patch
 
-    for patch in _enumerate_composed_patches(groups):
+    for patch in _enumerate_composed_patches(inputs, groups):
         signature = _patch_signature(patch)
         if signature in yielded_signatures:
             continue
@@ -571,6 +581,7 @@ def enumerate_synthesis_patches(
     for group in groups:
         for option in group.options[1:]:
             patch = _patch_from_selection(
+                inputs,
                 (_SelectedOption(group, option),),
                 strategy="delta_helper_compiler",
             )
@@ -943,7 +954,10 @@ def _append_unique_option(options: list[_SpliceOption], option: _SpliceOption) -
     return True
 
 
-def _enumerate_composed_patches(groups: list[_LoweringSpliceGroup]) -> Iterable[SynthesisPatch]:
+def _enumerate_composed_patches(
+    inputs: SynthesisInputs,
+    groups: list[_LoweringSpliceGroup],
+) -> Iterable[SynthesisPatch]:
     usable_groups = [group for group in groups if group.options]
     if len(usable_groups) < 2:
         return
@@ -967,7 +981,7 @@ def _enumerate_composed_patches(groups: list[_LoweringSpliceGroup]) -> Iterable[
         beam = _trim_composition_beam(next_beam)
 
     for selection in _trim_composition_beam([selection for selection in beam if len(selection) >= 2]):
-        patch = _patch_from_selection(selection, strategy="delta_helper_composer")
+        patch = _patch_from_selection(inputs, selection, strategy="delta_helper_composer")
         signature = _patch_signature(patch)
         if signature in yielded_signatures:
             continue
@@ -1064,6 +1078,7 @@ def _splice_expr_replace_keys(splice: DeltaSplice) -> set[SourceNodeId]:
 
 
 def _patch_from_selection(
+    inputs: SynthesisInputs,
     selection: tuple[_SelectedOption, ...],
     strategy: str,
 ) -> SynthesisPatch:
@@ -1081,6 +1096,7 @@ def _patch_from_selection(
         for splice in splices
         for argument in splice.cut.slot.kernel_arguments
     )
+    loop_refinements = _loop_refinements_for_selection(inputs, selection)
     if len(selection) == 1:
         group = selection[0].group
         metadata = {
@@ -1112,8 +1128,114 @@ def _patch_from_selection(
         splices=splices,
         helper_functions=helper_functions,
         kernel_arguments=kernel_arguments,
+        loop_refinements=loop_refinements,
         metadata=metadata,
     )
+
+
+def _loop_refinements_for_selection(
+    inputs: SynthesisInputs,
+    selection: tuple[_SelectedOption, ...],
+) -> tuple[LoopDomainRefinement, ...]:
+    refinements_by_loop: dict[SourceNodeId, LoopDomainRefinement] = {}
+    for selected in selection:
+        computation = selected.group.computation
+        if computation is None:
+            continue
+        pass_predicates = tuple(_delta_domain_pass_predicates(computation.value))
+        if not pass_predicates:
+            continue
+        for splice in selected.option.splices:
+            for predicate in pass_predicates:
+                try:
+                    source_predicate = _delta_expr_to_ast(predicate, splice.bindings)
+                except UnsupportedSynthesisError:
+                    continue
+                for scope_node_id in _splice_scope_node_ids(splice):
+                    try:
+                        inferred = infer_loop_domain_refinements(
+                            inputs.source_program,
+                            scope_node_id,
+                            source_predicate,
+                        )
+                    except UnsupportedTileDomainRefinementError:
+                        continue
+                    for refinement in inferred:
+                        existing = refinements_by_loop.get(refinement.loop_node_id)
+                        refinements_by_loop[refinement.loop_node_id] = (
+                            refinement
+                            if existing is None
+                            else merge_loop_domain_refinements(existing, refinement)
+                        )
+    return tuple(refinements_by_loop.values())
+
+
+def _splice_scope_node_ids(splice: DeltaSplice) -> tuple[SourceNodeId, ...]:
+    ids = [
+        splice.cut.slot.producer_node_id,
+        splice.cut.slot.consumer_node_id,
+    ]
+    result: list[SourceNodeId] = []
+    for node_id in ids:
+        if node_id is None or node_id in result:
+            continue
+        result.append(node_id)
+    return tuple(result)
+
+
+def _delta_domain_pass_predicates(value: DeltaExpr | object) -> Iterable[DeltaExpr | object]:
+    if not isinstance(value, DeltaExpr):
+        return
+    if value.op == "where" and len(value.args) == 3:
+        predicate, true_value, false_value = value.args
+        if _is_delta_load(true_value) and _is_domain_reject_value(false_value):
+            yield predicate
+        if _is_delta_load(false_value) and _is_domain_reject_value(true_value):
+            yield _negate_delta_predicate(predicate)
+    for arg in value.args:
+        yield from _delta_domain_pass_predicates(arg)
+
+
+def _is_domain_reject_value(value: DeltaExpr | object) -> bool:
+    if isinstance(value, DeltaExpr):
+        return False
+    return isinstance(value, float) and math.isinf(value)
+
+
+def _negate_delta_predicate(value: DeltaExpr | object) -> DeltaExpr | object:
+    if not isinstance(value, DeltaExpr):
+        return DeltaExpr("logical_not", (value,))
+    if value.op == "logical_not" and len(value.args) == 1:
+        return value.args[0]
+    inverse_compare_ops = {
+        "le": "gt",
+        "lt": "ge",
+        "ge": "lt",
+        "gt": "le",
+    }
+    if value.op in inverse_compare_ops and len(value.args) == 2:
+        return DeltaExpr(inverse_compare_ops[value.op], value.args)
+    if value.op == "logical_and" and len(value.args) == 2:
+        return DeltaExpr(
+            "logical_or",
+            tuple(_negate_delta_predicate(arg) for arg in value.args),
+        )
+    if value.op == "logical_or" and len(value.args) == 2:
+        return DeltaExpr(
+            "logical_and",
+            tuple(_negate_delta_predicate(arg) for arg in value.args),
+        )
+    if value.op == "bitwise_and" and len(value.args) == 2:
+        return DeltaExpr(
+            "bitwise_or",
+            tuple(_negate_delta_predicate(arg) for arg in value.args),
+        )
+    if value.op == "bitwise_or" and len(value.args) == 2:
+        return DeltaExpr(
+            "bitwise_and",
+            tuple(_negate_delta_predicate(arg) for arg in value.args),
+        )
+    return DeltaExpr("logical_not", (value,))
 
 
 def _splice_uses_helper(splice: DeltaSplice) -> bool:

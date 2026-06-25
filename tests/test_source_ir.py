@@ -4,6 +4,7 @@ from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
     KernelArgument,
+    LoopDomainRefinement,
     SourceCut,
     SourceValueHole,
     SourceValueSlot,
@@ -177,6 +178,56 @@ def run_kernmorph_source(x, params):
 
     assert "def generated_kernel" in rendered
     assert "y = (x + 1) * 2" in rendered
+
+
+def test_render_candidate_source_refines_tl_range_loop_domain(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(N_CTX: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    start_m = tl.program_id(0)
+    for start_n in tl.range(0, N_CTX, BLOCK_N, warp_specialize=False):
+        qk = start_n
+    return
+
+
+def run_kernmorph_source(x, params):
+    _kernel[(1,)](x.numel(), BLOCK_M=16, BLOCK_N=16)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    loop_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "loop" and info.name == "start_n"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            loop_refinements=(
+                LoopDomainRefinement(
+                    loop_node_id=loop_id,
+                    new_hi=ast.parse("tl.minimum(N_CTX, (start_m + 1) * BLOCK_M)", mode="eval").body,
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert (
+        "for start_n in tl.range(0, tl.minimum(N_CTX, (start_m + 1) * BLOCK_M), "
+        "BLOCK_N, warp_specialize=False):"
+    ) in rendered
+    assert "qk = start_n" in rendered
 
 
 def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):

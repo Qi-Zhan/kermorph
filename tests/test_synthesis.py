@@ -49,8 +49,11 @@ class _StaticGenerator:
 def test_synthesis_loop_reports_missing_default_candidate(tmp_path):
     synthesis_inputs = _make_simple_task(tmp_path)
 
-    with pytest.raises(UnsupportedSynthesisError, match="no source binding candidates"):
-        synthesize_candidate_for_task(synthesis_inputs)
+    result = synthesize_candidate_for_task(synthesis_inputs)
+
+    assert result.status == "unavailable"
+    assert "no source binding candidates for compiled delta" in result.reason
+    assert not result.attempts
 
 
 def test_synthesis_loop_accepts_first_correct_candidate(tmp_path):
@@ -357,6 +360,10 @@ def run_kernmorph_source(q, k, params):
 
     assert any(
         "_kernmorph_delta_0(qk, row_offsets[:, None], block_start + col_offsets[None, :])" in rendered
+        for rendered in rendered_candidates
+    )
+    assert any(
+        "for block_start in tl.range(0, tl.minimum(64, start_m * BLOCK_M + BLOCK_M), BLOCK_N):" in rendered
         for rendered in rendered_candidates
     )
 

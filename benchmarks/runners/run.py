@@ -32,6 +32,10 @@ from benchmarks.runners.sweep import format_float, iter_sweep_points, resolve_se
 
 PASS_THROUGH_STATUSES = {"ok", "missing", "unsupported", "skipped"}
 DEFAULT_BASELINES = ["pytorch_eager", "torch_compile", "flex_attention", "qimeng_attention", "vanilla_llm", "kernmorph"]
+OOM_REASON_PATTERNS = (
+    "out of memory",
+    "tried to allocate",
+)
 
 
 def _time_cuda(fn: Callable, repeat: int) -> float:
@@ -84,6 +88,62 @@ def _base_record(args, baseline: BaselineSpec, task: str, device: str) -> dict[s
         "warmup": args.warmup,
         "repeat": args.repeat,
     }
+
+
+def _reason_is_oom(reason: Any) -> bool:
+    if reason is None:
+        return False
+    text = str(reason).lower()
+    return any(pattern in text for pattern in OOM_REASON_PATTERNS)
+
+
+def _failure_kind(status: Any, reason: Any) -> str:
+    if status == "ok":
+        return "none"
+    if status == "unsupported" or status == "unavailable":
+        return "unsupported"
+    if status == "missing":
+        return "missing"
+    if status == "skipped":
+        return "skipped"
+    if _reason_is_oom(reason):
+        return "oom"
+    if status == "correctness_failed":
+        return "numerical"
+    return "runtime"
+
+
+def _annotate_failure_kind(record: dict[str, Any]) -> dict[str, Any]:
+    annotated = dict(record)
+    attempts = annotated.get("attempts")
+    if isinstance(attempts, list):
+        annotated_attempts = [
+            _annotate_failure_kind(attempt) if isinstance(attempt, dict) else attempt
+            for attempt in attempts
+        ]
+        annotated["attempts"] = annotated_attempts
+        own_kind = _failure_kind(annotated.get("status"), annotated.get("reason"))
+        if own_kind != "runtime":
+            annotated["failure_kind"] = own_kind
+            return annotated
+        attempt_kinds = [attempt.get("failure_kind") for attempt in annotated_attempts if isinstance(attempt, dict)]
+        if "oom" in attempt_kinds:
+            annotated["failure_kind"] = "oom"
+            return annotated
+        if "unsupported" in attempt_kinds:
+            annotated["failure_kind"] = "unsupported"
+            return annotated
+        if "missing" in attempt_kinds:
+            annotated["failure_kind"] = "missing"
+            return annotated
+        if "numerical" in attempt_kinds:
+            annotated["failure_kind"] = "numerical"
+            return annotated
+        if "runtime" in attempt_kinds:
+            annotated["failure_kind"] = "runtime"
+            return annotated
+    annotated["failure_kind"] = _failure_kind(annotated.get("status"), annotated.get("reason"))
+    return annotated
 
 
 def _check_callable(torch, fn: Callable, reference: Callable, inputs: tuple[Any, ...], metrics, dtype: str, device: str) -> dict[str, Any]:
@@ -298,6 +358,7 @@ def _run_sampled_llm_baseline(
             {
                 "sample": record.get("sample"),
                 "status": record.get("status"),
+                "failure_kind": _failure_kind(record.get("status"), record.get("reason")),
                 "latency_ms": record.get("latency_ms"),
                 "reason": record.get("reason"),
                 "candidate_path": record.get("candidate_path"),
@@ -318,6 +379,7 @@ def _run_sampled_llm_baseline(
             {
                 "sample": record.get("sample"),
                 "status": record.get("status"),
+                "failure_kind": _failure_kind(record.get("status"), record.get("reason")),
                 "reason": record.get("reason"),
                 "candidate_path": record.get("candidate_path"),
             }
@@ -422,17 +484,10 @@ def run_one(args, task: str) -> list[dict[str, Any]]:
     reference = load_reference(task)
 
     records: list[dict[str, Any]] = []
-    pytorch_latency_ms = None
     for baseline in baselines:
         runner = BASELINE_RUNNERS[baseline.id]
         record = runner(torch, args, task, device, reference, inputs, metrics, baseline)
-        if baseline.id == "pytorch_eager" and record.get("status") == "ok" and record.get("latency_ms") is not None:
-            pytorch_latency_ms = float(record["latency_ms"])
-        records.append(record)
-    if pytorch_latency_ms:
-        for record in records:
-            if record.get("status") == "ok" and record.get("latency_ms"):
-                record["speedup_vs_pytorch"] = float(pytorch_latency_ms / float(record["latency_ms"]))
+        records.append(_annotate_failure_kind(record))
     return records
 
 
@@ -463,6 +518,7 @@ def run_sweep(args) -> list[dict[str, Any]]:
             ]
 
         for record in point_records:
+            record = _annotate_failure_kind(record)
             records.append(record)
             write_record(record, args.output)
         if not args.continue_on_error and any(record.get("status") not in PASS_THROUGH_STATUSES for record in point_records):
@@ -473,13 +529,13 @@ def run_sweep(args) -> list[dict[str, Any]]:
 def _markdown_table(records: list[dict[str, Any]]) -> str:
     columns = [
         "status",
+        "failure_kind",
         "baseline",
         "task",
         "model",
         "seq_len",
         "dtype",
         "latency_ms",
-        "speedup_vs_pytorch",
         "selected_sample",
         "reason",
     ]
@@ -488,13 +544,13 @@ def _markdown_table(records: list[dict[str, Any]]) -> str:
         rows.append(
             [
                 str(record.get("status", "")),
+                str(record.get("failure_kind", "")),
                 str(record.get("baseline_display", record.get("baseline", ""))),
                 str(record.get("task", "")),
                 str(record.get("model", "")),
                 str(record.get("seq_len", "")),
                 str(record.get("dtype", "")),
                 format_float(record.get("latency_ms")),
-                format_float(record.get("speedup_vs_pytorch")),
                 str(record.get("selected_sample", "")),
                 str(record.get("reason", "")),
             ]
