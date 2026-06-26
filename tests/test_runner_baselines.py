@@ -137,9 +137,9 @@ def test_runner_records_missing_vanilla_llm_candidates(monkeypatch, tmp_path):
 
     assert len(records) == 1
     assert records[0]["baseline"] == "vanilla_llm"
-    assert records[0]["baseline_display"] == "Vanilla LLM"
+    assert records[0]["baseline_display"] == "LLM Edit"
     assert records[0]["status"] == "missing"
-    assert records[0]["reason"] == "missing Vanilla LLM candidates"
+    assert records[0]["reason"] == "missing LLM Edit candidates"
 
 
 def test_runner_selects_fastest_correct_vanilla_llm_candidate(monkeypatch, tmp_path):
@@ -308,7 +308,7 @@ def test_markdown_table_includes_baseline_names_and_selection():
         [
             {
                 "status": "ok",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "task": "causal",
                 "model": "llama2_7b",
                 "seq_len": 1024,
@@ -319,7 +319,7 @@ def test_markdown_table_includes_baseline_names_and_selection():
         ]
     )
 
-    assert "Vanilla LLM" in table
+    assert "LLM Edit" in table
     assert "candidate_03" in table
     assert "latency_ms" in table
 
@@ -581,19 +581,19 @@ def test_summarize_baselines_computes_status_counts_and_latency():
         [
             {
                 "baseline": "vanilla_llm",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "status": "ok",
                 "latency_ms": 4.0,
             },
             {
                 "baseline": "vanilla_llm",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "status": "ok",
                 "latency_ms": 1.0,
             },
             {
                 "baseline": "vanilla_llm",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "status": "correctness_failed",
             },
             {
@@ -612,7 +612,7 @@ def test_summarize_baselines_computes_status_counts_and_latency():
     assert vanilla["pass_rate"] == 2 / 3
     assert vanilla["median_latency_ms"] == 2.5
     table = summarize_baselines.render_markdown(rows)
-    assert "Vanilla LLM" in table
+    assert "LLM Edit" in table
     assert "FlexAttention" in table
     assert "median_latency_ms" in table
 
@@ -622,7 +622,7 @@ def test_summarize_baselines_reports_llm_pass_at_k_and_sample_stats():
         [
             {
                 "baseline": "vanilla_llm",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "status": "ok",
                 "selected_sample": "candidate_05",
                 "attempts": [
@@ -633,7 +633,7 @@ def test_summarize_baselines_reports_llm_pass_at_k_and_sample_stats():
             },
             {
                 "baseline": "vanilla_llm",
-                "baseline_display": "Vanilla LLM",
+                "baseline_display": "LLM Edit",
                 "status": "correctness_failed",
                 "attempts": [
                     {"sample": "candidate_00", "status": "correctness_failed"},
@@ -675,7 +675,7 @@ def test_summarize_baselines_cli_writes_markdown_and_json(tmp_path):
                 json.dumps(
                     {
                         "baseline": "vanilla_llm",
-                        "baseline_display": "Vanilla LLM",
+                        "baseline_display": "LLM Edit",
                         "status": "missing",
                     }
                 ),
@@ -704,7 +704,7 @@ def test_summarize_baselines_cli_writes_markdown_and_json(tmp_path):
 
     assert result.returncode == 0
     assert "PyTorch" in result.stdout
-    assert "Vanilla LLM" in markdown_path.read_text(encoding="utf-8")
+    assert "LLM Edit" in markdown_path.read_text(encoding="utf-8")
     rows = json.loads(json_path.read_text(encoding="utf-8"))
     assert {row["baseline"] for row in rows} == {"pytorch_eager", "vanilla_llm"}
 

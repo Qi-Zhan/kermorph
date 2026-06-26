@@ -1,4 +1,4 @@
-# Vanilla LLM Prompt Template
+# LLM Edit Prompt Template
 
 Use this prompt to generate candidate files under
 `baselines/vanilla_llm/candidates/<provider>/<task>/candidate_XX.py`. Store raw

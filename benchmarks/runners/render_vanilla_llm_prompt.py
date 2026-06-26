@@ -75,7 +75,7 @@ def render_prompt(task_dir: Path) -> str:
     for filename in METHOD_INPUT_FILES:
         path = task_dir / filename
         if not path.is_file():
-            raise FileNotFoundError(f"missing Vanilla LLM prompt input: {path}")
+            raise FileNotFoundError(f"missing LLM Edit prompt input: {path}")
         contents[filename] = path.read_text(encoding="utf-8")
     return PROMPT_TEMPLATE.format(
         source_py=contents["source.py"].rstrip(),
@@ -102,7 +102,7 @@ def render_prompt_file(task: str, provider: str, sample: int, prompt_root: Path,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Render a Vanilla LLM prompt for one benchmark task.")
+    parser = argparse.ArgumentParser(description="Render an LLM Edit prompt for one benchmark task.")
     parser.add_argument("--baseline", choices=LLM_PROMPT_BASELINES, default="vanilla_llm")
     parser.add_argument("--task", help="Task directory name under benchmarks/tasks")
     parser.add_argument("--tasks", nargs="+", default=None, help="Tasks to render; use 'all' for every task.")

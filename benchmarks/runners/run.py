@@ -439,8 +439,8 @@ def _run_vanilla_llm(torch, args, task, device, reference, inputs, metrics, base
         paths,
         args.vanilla_llm_provider,
         missing_dir,
-        "missing Vanilla LLM candidates",
-        "no Vanilla LLM candidate passed correctness",
+        "missing LLM Edit candidates",
+        "no LLM Edit candidate passed correctness",
     )
 
 

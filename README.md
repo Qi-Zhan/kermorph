@@ -2,7 +2,7 @@
 
 This repository contains the KernMorph prototype and the benchmark harness used
 to evaluate generated Triton kernels against PyTorch, torch.compile,
-FlexAttention, and Vanilla LLM baselines.
+FlexAttention, and LLM Edit baselines.
 
 ## Layout
 
@@ -125,7 +125,7 @@ numerical   correctness failure
 
 ## Notes
 
-- Vanilla LLM is file-based during evaluation. The runner loads stored
+- LLM Edit is file-based during evaluation. The runner loads stored
   candidates under `baselines/vanilla_llm/candidates/<provider>/<task>/` and
   selects the fastest correct sample up to `--best-of-k`.
 - FlexAttention is only defined for supported softmax-attention variants.

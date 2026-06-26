@@ -1,4 +1,4 @@
-# Vanilla LLM Baseline
+# LLM Edit Baseline
 
 Store generated artifacts under:
 

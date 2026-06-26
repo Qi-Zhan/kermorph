@@ -34,7 +34,7 @@ BUILTIN_BASELINES: dict[str, BaselineSpec] = {
     ),
     "vanilla_llm": BaselineSpec(
         id="vanilla_llm",
-        display_name="Vanilla LLM",
+        display_name="LLM Edit",
         kind="llm",
         description="LLM-written source-kernel rewrite candidates stored as external files.",
     ),
