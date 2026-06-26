@@ -43,19 +43,28 @@ def test_loop_body_object_capture():
     assert captured.store_value.op == "where"
 
 
-def test_multiple_loop_bodies_raise_unsupported():
+def test_multiple_loop_bodies_select_final_pointwise_store():
     first = _minimal_loop_body("buf0")
     second = _minimal_loop_body("buf1")
 
-    with pytest.raises(InductorBridgeError, match="final output selection is not implemented"):
-        inductor_bridge._select_single_loop_body((first, second))
+    selected = inductor_bridge._select_final_pointwise_loop_body((first, second))
+
+    assert selected is second
 
 
-def _minimal_loop_body(store_buffer: str) -> InductorLoopBody:
+def test_loop_body_selection_requires_pointwise_store():
+    reduction = _minimal_loop_body("buf0", store_kind="store_reduction")
+
+    with pytest.raises(InductorBridgeError, match="pointwise LoopBody"):
+        inductor_bridge._select_final_pointwise_loop_body((reduction,))
+
+
+def _minimal_loop_body(store_buffer: str, store_kind: str = "store") -> InductorLoopBody:
     return InductorLoopBody(
         var_ranges={},
         index_defs={},
         store_buffer=store_buffer,
         store_index=0,
         store_value=0,
+        store_kind=store_kind,
     )

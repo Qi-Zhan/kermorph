@@ -114,7 +114,7 @@ def compile_fx_with_inductor_loop_body(
     SchedulerNode construction and walks the captured LoopBody FX graph.
     """
     program = compile_fx_with_inductor_program(graph_module, example_inputs)
-    return _select_single_loop_body(program.stages)
+    return _select_final_pointwise_loop_body(program.stages)
 
 
 def compile_fx_with_inductor_program(
@@ -186,15 +186,11 @@ def compile_fx_with_inductor_program(
     return InductorProgram(stages=loop_bodies)
 
 
-def _select_single_loop_body(loop_bodies: tuple[InductorLoopBody, ...]) -> InductorLoopBody:
+def _select_final_pointwise_loop_body(loop_bodies: tuple[InductorLoopBody, ...]) -> InductorLoopBody:
     pointwise = tuple(stage for stage in loop_bodies if stage.store_kind == "store")
     if not pointwise:
         raise InductorBridgeError("Inductor did not produce a pointwise LoopBody")
-    if len(loop_bodies) != 1 or len(pointwise) != 1:
-        raise InductorBridgeError(
-            f"Inductor produced {len(loop_bodies)} LoopBodies; final output selection is not implemented"
-        )
-    return pointwise[0]
+    return pointwise[-1]
 
 
 def loop_body_from_inductor_object(
