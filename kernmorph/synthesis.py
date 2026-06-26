@@ -2667,6 +2667,12 @@ class _TritonStageContext:
 
 
 @dataclass(frozen=True)
+class _TensorAxisBinding:
+    symbol: str
+    offset: int = 0
+
+
+@dataclass(frozen=True)
 class _RowVectorKernelContract:
     kernel_name: str
     row_name: str
@@ -3932,13 +3938,16 @@ def _source_producer_load_expr(
     index: InductorExpr | object,
     context: _TritonStageContext,
 ) -> ast.expr:
-    axis_symbols = _axis_symbols_for_linear_index(
+    axis_bindings = _axis_bindings_for_linear_index(
         _index_expr_source(index),
         context.source_producer.source_shape,
+        context.stage.var_ranges,
     )
-    roles = [context.symbols[symbol].role for symbol in axis_symbols]
+    roles = [context.symbols[binding.symbol].role for binding in axis_bindings]
     if roles != ["batch", "reduce", "inner"]:
         raise UnsupportedSynthesisError(f"unsupported source producer axis roles: {roles}")
+    if any(binding.offset != 0 for binding in axis_bindings):
+        raise UnsupportedSynthesisError("source producer offset loads are not supported yet")
     token_ptr = ast.BinOp(
         left=ast.Name(id=context.source_producer.index_arg, ctx=ast.Load()),
         op=ast.Add(),
@@ -3981,19 +3990,25 @@ def _triton_load_pointer_and_mask(
     shape = context.input_buffer_shapes.get(buffer)
     if arg_name is None or shape is None:
         raise UnsupportedSynthesisError(f"cannot bind Triton load buffer {buffer!r}")
-    axis_symbols = _axis_symbols_for_linear_index(_index_expr_source(index), shape)
-    axis_roles = [context.symbols[symbol].role for symbol in axis_symbols]
-    offset = _dynamic_tensor_offset(arg_name, axis_symbols, axis_roles, context)
-    mask = _combined_axis_mask(axis_symbols, context)
+    axis_bindings = _axis_bindings_for_linear_index(_index_expr_source(index), shape, context.stage.var_ranges)
+    axis_roles = [context.symbols[binding.symbol].role for binding in axis_bindings]
+    offset = _dynamic_tensor_offset(arg_name, axis_bindings, axis_roles, context)
+    mask = _combined_axis_mask(axis_bindings, context)
     return offset, mask
 
 
 def _axis_symbols_for_linear_index(index_source: str, shape: tuple[int, ...]) -> list[str]:
+    return [binding.symbol for binding in _axis_bindings_for_linear_index(index_source, shape)]
+
+
+def _axis_bindings_for_linear_index(
+    index_source: str,
+    shape: tuple[int, ...],
+    var_ranges: dict[str, str] | None = None,
+) -> list[_TensorAxisBinding]:
     coeffs, constant = _affine_terms(index_source)
-    if constant != 0:
-        raise UnsupportedSynthesisError(f"non-zero load index constants are not supported yet: {index_source!r}")
     strides = _row_major_strides(shape)
-    axis_symbols: list[str | None] = [None] * len(shape)
+    axis_bindings: list[_TensorAxisBinding | None] = [None] * len(shape)
     for symbol, coeff in coeffs.items():
         matches = [axis for axis, stride in enumerate(strides) if stride == coeff]
         if len(matches) != 1:
@@ -4001,23 +4016,76 @@ def _axis_symbols_for_linear_index(index_source: str, shape: tuple[int, ...]) ->
                 f"cannot map index coefficient {coeff} for {symbol!r} onto shape {shape}"
             )
         axis = matches[0]
-        if axis_symbols[axis] is not None:
+        if axis_bindings[axis] is not None:
             raise UnsupportedSynthesisError(f"multiple symbols map to tensor axis {axis} in {index_source!r}")
-        axis_symbols[axis] = symbol
-    if any(symbol is None for symbol in axis_symbols):
+        axis_bindings[axis] = _TensorAxisBinding(symbol=symbol)
+    if any(binding is None for binding in axis_bindings):
         raise UnsupportedSynthesisError(f"index {index_source!r} does not cover shape {shape}")
-    return [symbol for symbol in axis_symbols if symbol is not None]
+    if constant:
+        offsets = _row_major_constant_axis_offsets(constant, shape, strides, index_source)
+        axis_bindings = [
+            _TensorAxisBinding(symbol=binding.symbol, offset=offset)
+            if binding is not None
+            else None
+            for binding, offset in zip(axis_bindings, offsets, strict=True)
+        ]
+        _validate_axis_offsets_do_not_carry(axis_bindings, shape, var_ranges, index_source)
+    return [binding for binding in axis_bindings if binding is not None]
+
+
+def _row_major_constant_axis_offsets(
+    constant: int,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    index_source: str,
+) -> tuple[int, ...]:
+    if constant < 0:
+        raise UnsupportedSynthesisError(f"negative affine index constants are not supported yet: {index_source!r}")
+    remaining = constant
+    offsets: list[int] = []
+    for dim, stride in zip(shape, strides, strict=True):
+        offset = remaining // stride
+        remaining %= stride
+        if offset >= dim:
+            raise UnsupportedSynthesisError(f"affine index constant exceeds shape {shape}: {index_source!r}")
+        offsets.append(offset)
+    return tuple(offsets)
+
+
+def _validate_axis_offsets_do_not_carry(
+    axis_bindings: list[_TensorAxisBinding | None],
+    shape: tuple[int, ...],
+    var_ranges: dict[str, str] | None,
+    index_source: str,
+) -> None:
+    if var_ranges is None:
+        raise UnsupportedSynthesisError(f"cannot prove affine index constant is axis-local: {index_source!r}")
+    for axis, binding in enumerate(axis_bindings):
+        if binding is None or binding.offset == 0:
+            continue
+        extent = _static_int(var_ranges.get(binding.symbol))
+        if extent is None:
+            raise UnsupportedSynthesisError(f"cannot prove affine index constant is axis-local: {index_source!r}")
+        if extent + binding.offset > shape[axis]:
+            raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
+
+
+def _static_int(value: object) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 def _dynamic_tensor_offset(
     arg_name: str,
-    axis_symbols: list[str],
+    axis_bindings: list[_TensorAxisBinding],
     axis_roles: list[str],
     context: _TritonStageContext,
 ) -> ast.expr:
     terms: list[ast.expr] = []
-    for axis, symbol in enumerate(axis_symbols):
-        coord = copy.deepcopy(context.symbols[symbol].expr)
+    for axis, binding in enumerate(axis_bindings):
+        coord = _axis_coordinate_expr(binding, context)
         stride = _dynamic_stride_expr(axis_roles[axis + 1 :])
         if stride is not None:
             coord = ast.BinOp(left=coord, op=ast.Mult(), right=stride)
@@ -4028,6 +4096,13 @@ def _dynamic_tensor_offset(
     for term in terms[1:]:
         offset = ast.BinOp(left=offset, op=ast.Add(), right=term)
     return ast.BinOp(left=ast.Name(id=arg_name, ctx=ast.Load()), op=ast.Add(), right=offset)
+
+
+def _axis_coordinate_expr(binding: _TensorAxisBinding, context: _TritonStageContext) -> ast.expr:
+    coord = copy.deepcopy(context.symbols[binding.symbol].expr)
+    if binding.offset:
+        coord = ast.BinOp(left=coord, op=ast.Add(), right=ast.Constant(value=binding.offset))
+    return coord
 
 
 def _dynamic_stride_expr(trailing_roles: list[str]) -> ast.expr | None:
@@ -4050,14 +4125,22 @@ def _size_expr_for_role(role: str) -> ast.expr:
     raise UnsupportedSynthesisError(f"unsupported tensor axis role: {role}")
 
 
-def _combined_axis_mask(axis_symbols: list[str], context: _TritonStageContext) -> ast.expr:
-    masks = [context.symbols[symbol].mask for symbol in axis_symbols if context.symbols[symbol].mask is not None]
+def _combined_axis_mask(axis_bindings: list[_TensorAxisBinding], context: _TritonStageContext) -> ast.expr:
+    masks = [_axis_mask_expr(binding, context) for binding in axis_bindings]
+    masks = [mask for mask in masks if mask is not None]
     if not masks:
         return ast.Constant(value=True)
     mask = copy.deepcopy(masks[0])
     for item in masks[1:]:
         mask = ast.BinOp(left=mask, op=ast.BitAnd(), right=copy.deepcopy(item))
     return mask
+
+
+def _axis_mask_expr(binding: _TensorAxisBinding, context: _TritonStageContext) -> ast.expr | None:
+    stage_symbol = context.symbols[binding.symbol]
+    if stage_symbol.mask is None:
+        return None
+    return copy.deepcopy(stage_symbol.mask)
 
 
 def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:

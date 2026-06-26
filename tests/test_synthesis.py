@@ -90,6 +90,70 @@ def test_default_generator_emits_no_delta_candidate(tmp_path):
     assert result.attempts[0]["candidate"]["metadata"]["strategy"] == "no_delta"
 
 
+def test_triton_load_binding_supports_positive_affine_constant_offsets():
+    context = synthesis._TritonStageContext(
+        stage=InductorLoopBody(
+            var_ranges={"p0": "4", "p1": "6"},
+            index_defs={},
+            store_buffer="buf0",
+            store_index=0,
+            store_value=0,
+        ),
+        symbols={
+            "p0": synthesis._StageSymbol(ast.parse("batch_id", mode="eval").body, None, "batch"),
+            "p1": synthesis._StageSymbol(
+                ast.parse("offs_d", mode="eval").body,
+                ast.parse("valid_d", mode="eval").body,
+                "inner",
+            ),
+        },
+        input_buffer_args={"arg0_1": "x"},
+        input_buffer_shapes={"arg0_1": (4, 8)},
+        source_producer=None,
+        accumulator_names={},
+    )
+
+    pointer, mask = synthesis._triton_load_pointer_and_mask(
+        "arg0_1",
+        InductorExpr("index", ("8*p0 + p1 + 2",)),
+        context,
+    )
+
+    assert ast.unparse(ast.fix_missing_locations(pointer)) == "x + (batch_id * output_dim + (offs_d + 2))"
+    assert ast.unparse(ast.fix_missing_locations(mask)) == "valid_d"
+
+
+def test_triton_load_binding_rejects_affine_offsets_that_may_carry_axes():
+    context = synthesis._TritonStageContext(
+        stage=InductorLoopBody(
+            var_ranges={"p0": "4", "p1": "8"},
+            index_defs={},
+            store_buffer="buf0",
+            store_index=0,
+            store_value=0,
+        ),
+        symbols={
+            "p0": synthesis._StageSymbol(ast.parse("batch_id", mode="eval").body, None, "batch"),
+            "p1": synthesis._StageSymbol(
+                ast.parse("offs_d", mode="eval").body,
+                ast.parse("valid_d", mode="eval").body,
+                "inner",
+            ),
+        },
+        input_buffer_args={"arg0_1": "x"},
+        input_buffer_shapes={"arg0_1": (4, 8)},
+        source_producer=None,
+        accumulator_names={},
+    )
+
+    with pytest.raises(UnsupportedSynthesisError, match="may carry across tensor axes"):
+        synthesis._triton_load_pointer_and_mask(
+            "arg0_1",
+            InductorExpr("index", ("8*p0 + p1 + 2",)),
+            context,
+        )
+
+
 def test_default_generator_uses_synthesis_patch_hook(tmp_path, monkeypatch):
     synthesis_inputs = _make_simple_task(tmp_path)
     seen = {}
