@@ -40,14 +40,14 @@ def _w8a16_per_channel_source_kernel(a, qweight, scales, output, zero_points, bi
         k_idx = start_k + offs_k
         a_vals = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (k_idx[None, :] < K), other=0.0)
         q_vals = tl.load(q_ptrs, mask=(k_idx[:, None] < K) & (offs_n[None, :] < N), other=0).to(a.dtype.element_ty)
-        __km_value_1_1b50d1b0 = (_kernmorph_delta_1_pre(tl.load(zero_points + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :]), q_vals, tl.load(scales + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :])) / scale[None, :]).to(q_vals.dtype)
+        __km_value_1_1b50d1b0 = (_kernmorph_delta_1_pre(tl.load(zero_points + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :], mask=(pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :] < N, other=0.0), q_vals, tl.load(scales + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :], mask=(pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :] < N, other=0.0)) / scale[None, :]).to(q_vals.dtype)
         acc = tl.dot(a_vals, __km_value_1_1b50d1b0, acc=acc, input_precision='ieee')
         a_ptrs += BLOCK_K * stride_ak
         q_ptrs += BLOCK_K * stride_qk
     out_ptrs = output + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
     out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     acc = acc * scale[None, :]
-    acc = _kernmorph_delta_1_post(tl.load(bias + offs_n[None, :]), acc)
+    acc = _kernmorph_delta_1_post(tl.load(bias + offs_n[None, :], mask=offs_n[None, :] < N, other=0.0), acc)
     tl.store(out_ptrs, acc.to(output.dtype.element_ty), mask=out_mask)
 
 def generated_kernel(a, qweight, scales, zero_points, bias, params):

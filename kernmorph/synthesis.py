@@ -2599,6 +2599,7 @@ def _source_value_edge_stage_bindings(
                 index_bindings,
                 input_shape,
                 bind_shape_arguments=bind_shape_arguments,
+                source_axis_masks=edge.axis_masks,
             )
     if not bindings:
         raise UnsupportedSynthesisError("source value edge could not bind any stage inputs")
@@ -3508,6 +3509,20 @@ def _calls_named(
             yield child
 
 
+def _keyword_value(call: ast.Call, name: str) -> ast.expr | None:
+    for keyword in call.keywords:
+        if keyword.arg == name and isinstance(keyword.value, ast.expr):
+            return keyword.value
+    return None
+
+
+def _find_source_ast_node(root: ast.AST, source_node_id: SourceNodeId) -> ast.AST | None:
+    for node in ast.walk(root):
+        if get_source_node_id(node) == source_node_id:
+            return node
+    return None
+
+
 def _first_launch_call(
     statements: list[ast.stmt],
     kernel_name: str,
@@ -4299,6 +4314,7 @@ def _load_bindings_for_slot(
             arg_name,
             {**index_bindings, **bindings},
             input_shape,
+            source_axis_masks=_source_slot_consumer_masks(inputs, slot),
         )
         visiting.remove(buffer)
 
@@ -4307,6 +4323,38 @@ def _load_bindings_for_slot(
     if len(bindings) != len(load_buffers):
         raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
     return bindings, _merge_kernel_arguments(kernel_arguments)
+
+
+def _source_slot_consumer_masks(inputs: SynthesisInputs, slot: SourceValueSlot) -> tuple[ast.expr, ...]:
+    if slot.consumer_node_id is None:
+        return ()
+    source_info = inputs.source_program.source_map.get(slot.consumer_node_id)
+    if source_info is None:
+        return ()
+    function = inputs.source_program.functions.get(source_info.function_name)
+    if function is None:
+        return ()
+    consumer = _find_source_ast_node(function.node, slot.consumer_node_id)
+    if consumer is None:
+        return ()
+    env = _assignment_env_before_source_node(function.node.body, slot.consumer_node_id)
+    masks: list[ast.expr] = []
+    for call in _calls_named(consumer, "tl.store"):
+        mask = _keyword_value(call, "mask")
+        if mask is not None:
+            masks.append(_resolve_expr_aliases(mask, env))
+    return tuple(masks)
+
+
+def _assignment_env_before_source_node(statements: list[ast.stmt], source_node_id: SourceNodeId) -> dict[str, ast.expr]:
+    env: dict[str, ast.expr] = {}
+    for stmt in _statements_in_execution_order(statements):
+        if get_source_node_id(stmt) == source_node_id:
+            break
+        if any(get_source_node_id(node) == source_node_id for node in ast.walk(stmt)):
+            break
+        _update_simple_assignment_env(env, stmt)
+    return env
 
 
 def _input_buffer_origins(lowering: DeltaLowering) -> dict[str, str]:
@@ -4520,6 +4568,7 @@ def _external_tensor_load_expr(
     index_bindings: dict[str, ast.expr],
     input_shape: tuple[int, ...] = (),
     bind_shape_arguments: bool = True,
+    source_axis_masks: tuple[ast.expr, ...] = (),
 ) -> ast.expr:
     indexes = _load_index_exprs_for_buffer(expr, buffer)
     if not indexes:
@@ -4537,6 +4586,15 @@ def _external_tensor_load_expr(
         index_exprs.append(index_expr)
     if len(index_exprs) != 1:
         raise UnsupportedSynthesisError(f"external delta input {buffer!r} uses multiple load indexes")
+    mask = _external_tensor_load_mask(index_exprs[0], source_axis_masks)
+    keywords: list[ast.keyword] = []
+    if mask is not None:
+        keywords.extend(
+            [
+                ast.keyword(arg="mask", value=mask),
+                ast.keyword(arg="other", value=ast.Constant(value=0.0)),
+            ]
+        )
     return ast.Call(
         func=_parse_expr("tl.load"),
         args=[
@@ -4546,8 +4604,47 @@ def _external_tensor_load_expr(
                 right=index_exprs[0],
             )
         ],
-        keywords=[],
+        keywords=keywords,
     )
+
+
+def _external_tensor_load_mask(index_expr: ast.expr, source_axis_masks: tuple[ast.expr, ...]) -> ast.expr | None:
+    if not source_axis_masks:
+        return None
+    used_names = _mask_relevance_names(index_expr)
+    selected: list[ast.expr] = []
+    seen: set[str] = set()
+    for mask in source_axis_masks:
+        for conjunct in _split_bitand_conjuncts(mask):
+            mask_names = _mask_relevance_names(conjunct)
+            if not mask_names or not (mask_names & used_names):
+                continue
+            key = ast.dump(conjunct, include_attributes=False)
+            if key in seen:
+                continue
+            seen.add(key)
+            selected.append(copy.deepcopy(conjunct))
+    if not selected:
+        return None
+    result = selected[0]
+    for mask in selected[1:]:
+        result = ast.BinOp(left=result, op=ast.BitAnd(), right=mask)
+    return result
+
+
+def _split_bitand_conjuncts(expr: ast.expr) -> tuple[ast.expr, ...]:
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitAnd):
+        return (*_split_bitand_conjuncts(expr.left), *_split_bitand_conjuncts(expr.right))
+    return (expr,)
+
+
+def _mask_relevance_names(expr: ast.expr) -> set[str]:
+    names = set()
+    for name in _used_names(expr):
+        if name == "tl" or name.isupper():
+            continue
+        names.add(name)
+    return names
 
 
 def _external_tensor_shape_kernel_arguments(

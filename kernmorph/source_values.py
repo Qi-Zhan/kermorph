@@ -33,6 +33,7 @@ class SourceValueEdge:
     slot: SourceValueSlot
     placement: str
     axis_exprs: tuple[py_ast.expr, ...]
+    axis_masks: tuple[py_ast.expr, ...] = ()
     source_values_by_external_arg: tuple[tuple[str, py_ast.expr], ...] = ()
     kernel_param_by_external_arg: tuple[tuple[str, str], ...] = ()
 
@@ -453,7 +454,7 @@ class SourceValueGraph:
         store = _first_store_with_resolved_pointer(post_loop_statements)
         if store is None:
             return None
-        store_call, store_pointer = store
+        store_call, store_pointer, store_masks = store
         store_id = get_source_node_id(store_call) or f"kernel:{kernel_name}/body/store"
 
         kernel_param_by_external_arg = _kernel_param_by_external_arg_map(self.source_program, kernel_name)
@@ -474,8 +475,8 @@ class SourceValueGraph:
                 accumulator_name,
                 accumulator_node_id,
                 store_id,
-                store_call,
                 store_pointer,
+                store_masks,
                 kernel_param_by_external_arg,
             )
             if output_edge is None:
@@ -755,6 +756,7 @@ def _source_call_arg_edge(
         axis_exprs = tuple(_source_value_axis_exprs(source_statements, arg))
     except ValueError:
         return None
+    axis_masks = tuple(_source_value_axis_masks(source_statements, arg))
     node_id = get_source_node_id(stmt) or f"kernel:{kernel_name}/body/loop:value"
     value_expr = copy.deepcopy(arg)
     source_values = _source_values_by_external_arg(source_statements, arg, external_arg_by_kernel_param)
@@ -769,6 +771,7 @@ def _source_call_arg_edge(
         ),
         placement="replace_expr",
         axis_exprs=axis_exprs,
+        axis_masks=axis_masks,
         source_values_by_external_arg=tuple(sorted(source_values.items())),
         kernel_param_by_external_arg=tuple(sorted(kernel_param_by_external_arg.items())),
     )
@@ -779,8 +782,8 @@ def _source_output_edge(
     accumulator_name: str,
     accumulator_node_id: SourceNodeId,
     store_id: SourceNodeId,
-    store_call: py_ast.Call,
     store_pointer: py_ast.expr,
+    store_masks: tuple[py_ast.expr, ...],
     kernel_param_by_external_arg: dict[str, str],
 ) -> SourceValueEdge | None:
     try:
@@ -797,6 +800,7 @@ def _source_output_edge(
         ),
         placement="before_consumer",
         axis_exprs=axis_exprs,
+        axis_masks=store_masks,
         kernel_param_by_external_arg=tuple(sorted(kernel_param_by_external_arg.items())),
     )
 
@@ -830,6 +834,33 @@ def _axis_exprs_from_loaded_value(expr: py_ast.expr) -> list[py_ast.expr]:
         axes = _axis_exprs_from_offset(offset)
         if axes:
             return axes
+    return []
+
+
+def _source_value_axis_masks(
+    source_statements: list[py_ast.stmt],
+    expr: py_ast.expr,
+) -> list[py_ast.expr]:
+    env: dict[str, py_ast.expr] = {}
+    for stmt in source_statements:
+        _update_simple_assignment_env(env, stmt)
+    for node in py_ast.walk(expr):
+        if not isinstance(node, py_ast.Name) or not isinstance(node.ctx, py_ast.Load):
+            continue
+        value = env.get(node.id)
+        if value is None:
+            continue
+        masks = _axis_masks_from_loaded_value(_resolve_expr_aliases(value, env))
+        if masks:
+            return masks
+    return []
+
+
+def _axis_masks_from_loaded_value(expr: py_ast.expr) -> list[py_ast.expr]:
+    for call in _calls_named(expr, "tl.load"):
+        mask = _keyword_value(call, "mask")
+        if mask is not None:
+            return [copy.deepcopy(mask)]
     return []
 
 
@@ -927,13 +958,17 @@ def _kernel_param_by_external_arg_map(source_program: SourceProgram, kernel_name
 
 def _first_store_with_resolved_pointer(
     statements: list[py_ast.stmt],
-) -> tuple[py_ast.Call, py_ast.expr] | None:
+) -> tuple[py_ast.Call, py_ast.expr, tuple[py_ast.expr, ...]] | None:
     env: dict[str, py_ast.expr] = {}
     for stmt in statements:
         for call in _calls_named(stmt, "tl.store"):
             if not call.args:
                 continue
-            return call, _resolve_expr_aliases(call.args[0], env)
+            masks = []
+            mask = _keyword_value(call, "mask")
+            if mask is not None:
+                masks.append(_resolve_expr_aliases(mask, env))
+            return call, _resolve_expr_aliases(call.args[0], env), tuple(masks)
         _update_simple_assignment_env(env, stmt)
     return None
 
@@ -986,6 +1021,13 @@ def _calls_named(
     for child in py_ast.walk(node):
         if isinstance(child, py_ast.Call) and _call_name(child.func) == call_name:
             yield child
+
+
+def _keyword_value(call: py_ast.Call, name: str) -> py_ast.expr | None:
+    for keyword in call.keywords:
+        if keyword.arg == name and isinstance(keyword.value, py_ast.expr):
+            return keyword.value
+    return None
 
 
 def _first_launch_call(

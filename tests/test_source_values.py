@@ -191,7 +191,8 @@ def _kernel(a, b, scale, out, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr,
         b_ptrs += BLOCK_K * N
     acc = acc * scale[None, :]
     out_ptrs = out + offs_m[:, None] * N + offs_n[None, :]
-    tl.store(out_ptrs, acc)
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(out_ptrs, acc, mask=out_mask)
 
 
 def run_kernmorph_source(a, b, scale, params):
@@ -217,7 +218,12 @@ def run_kernmorph_source(a, b, scale, params):
         ast.unparse(ast.fix_missing_locations(expr))
         for expr in flows[0].output_edge.axis_exprs
     }
+    rendered_output_masks = {
+        ast.unparse(ast.fix_missing_locations(expr))
+        for expr in flows[0].output_edge.axis_masks
+    }
     assert rendered_inputs == {"lhs", "rhs"}
     assert "offs_m[:, None]" in rendered_output_axes
     assert "offs_n[None, :]" in rendered_output_axes
+    assert "(offs_m[:, None] < M) & (offs_n[None, :] < N)" in rendered_output_masks
     assert all(edge.slot.consumer_node_id is not None for edge in flows[0].input_edges)
