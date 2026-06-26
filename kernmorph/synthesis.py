@@ -4059,6 +4059,13 @@ def _validate_axis_offsets_do_not_carry(
 ) -> None:
     if var_ranges is None:
         raise UnsupportedSynthesisError(f"cannot prove affine index constant is axis-local: {index_source!r}")
+    negative_axes = [
+        axis
+        for axis, binding in enumerate(axis_bindings)
+        if binding is not None and binding.offset < 0
+    ]
+    if len(negative_axes) > 1:
+        raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
     for axis, binding in enumerate(axis_bindings):
         if binding is None or binding.offset == 0:
             continue
@@ -4068,6 +4075,8 @@ def _validate_axis_offsets_do_not_carry(
         if binding.offset > 0 and extent + binding.offset > shape[axis]:
             raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
         if binding.offset < 0 and abs(binding.offset) >= shape[axis]:
+            raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
+        if binding.offset < 0 and extent + binding.offset > shape[axis]:
             raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
 
 
