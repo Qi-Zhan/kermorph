@@ -1,0 +1,64 @@
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def _kernmorph_delta_1_pre(__load_arg0_1, __load_arg1_1, __load_arg2_1):
+    return (__load_arg1_1 - __load_arg0_1.to(tl.float32)) * __load_arg2_1
+
+@triton.jit
+def _kernmorph_delta_1_post(__load_arg4_1, __load_buf1):
+    return tl.maximum(__load_buf1 + __load_arg4_1, 0.0)
+
+def _autotune_configs():
+    return [triton.Config({'BLOCK_M': 64, 'BLOCK_N': 64, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4), triton.Config({'BLOCK_M': 64, 'BLOCK_N': 128, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4), triton.Config({'BLOCK_M': 128, 'BLOCK_N': 64, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4), triton.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 64, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=4), triton.Config({'BLOCK_M': 64, 'BLOCK_N': 128, 'BLOCK_K': 128, 'GROUP_SIZE_M': 8}, num_stages=4, num_warps=8), triton.Config({'BLOCK_M': 128, 'BLOCK_N': 128, 'BLOCK_K': 128, 'GROUP_SIZE_M': 8}, num_stages=3, num_warps=8)]
+
+@triton.jit
+def _swizzle_tile(pid, m, n, block_m: tl.constexpr, block_n: tl.constexpr, group_m: tl.constexpr):
+    grid_m = tl.cdiv(m, block_m)
+    grid_n = tl.cdiv(n, block_n)
+    width = group_m * grid_n
+    group_id = pid // width
+    group_size = tl.minimum(grid_m - group_id * group_m, group_m)
+    pid_m = group_id * group_m + pid % group_size
+    pid_n = pid % width // group_size
+    return (pid_m, pid_n)
+
+@triton.autotune(configs=_autotune_configs(), key=['M', 'N', 'K'])
+@triton.jit
+def _w8a16_per_channel_source_kernel(a, qweight, scales, output, zero_points, bias, M: tl.constexpr, K: tl.constexpr, N: tl.constexpr, stride_am: tl.constexpr, stride_ak: tl.constexpr, stride_qk: tl.constexpr, stride_qn: tl.constexpr, stride_om: tl.constexpr, stride_on: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
+    pid = tl.program_id(0)
+    pid_m, pid_n = _swizzle_tile(pid, M, N, BLOCK_M, BLOCK_N, GROUP_SIZE_M)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    a_ptrs = a + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    q_ptrs = qweight + offs_k[:, None] * stride_qk + offs_n[None, :] * stride_qn
+    scale = tl.load(scales + offs_n, mask=offs_n < N, other=1.0).to(tl.float32)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for start_k in range(0, K, BLOCK_K):
+        k_idx = start_k + offs_k
+        a_vals = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (k_idx[None, :] < K), other=0.0)
+        q_vals = tl.load(q_ptrs, mask=(k_idx[:, None] < K) & (offs_n[None, :] < N), other=0).to(a.dtype.element_ty)
+        __km_value_1_1b50d1b0 = (_kernmorph_delta_1_pre(tl.load(zero_points + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :]), q_vals, tl.load(scales + (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :])) / scale[None, :]).to(q_vals.dtype)
+        acc = tl.dot(a_vals, __km_value_1_1b50d1b0, acc=acc, input_precision='ieee')
+        a_ptrs += BLOCK_K * stride_ak
+        q_ptrs += BLOCK_K * stride_qk
+    out_ptrs = output + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    acc = acc * scale[None, :]
+    acc = _kernmorph_delta_1_post(tl.load(bias + offs_n[None, :]), acc)
+    tl.store(out_ptrs, acc.to(output.dtype.element_ty), mask=out_mask)
+
+def generated_kernel(a, qweight, scales, zero_points, bias, params):
+    a = a.detach().contiguous()
+    qweight = qweight.detach().contiguous()
+    scales = scales.detach().contiguous()
+    M, K = (int(dim) for dim in a.shape)
+    qk, N = (int(dim) for dim in qweight.shape)
+    if qk != K:
+        raise ValueError(f'qweight K dimension {qk} does not match activation K dimension {K}')
+    output = torch.empty((M, N), device=a.device, dtype=a.dtype)
+    grid = lambda meta: (triton.cdiv(M, meta['BLOCK_M']) * triton.cdiv(N, meta['BLOCK_N']),)
+    _w8a16_per_channel_source_kernel[grid](a, qweight, scales, output, zero_points, bias, M, K, N, a.stride(0), a.stride(1), qweight.stride(0), qweight.stride(1), output.stride(0), output.stride(1))
+    return output

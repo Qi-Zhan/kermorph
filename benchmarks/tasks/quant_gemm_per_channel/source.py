@@ -73,7 +73,7 @@ def _w8a16_per_channel_source_kernel(
             other=0,
         ).to(a.dtype.element_ty)
 
-        acc = tl.dot(a_vals, q_vals, acc=acc)
+        acc = tl.dot(a_vals, q_vals, acc=acc, input_precision="ieee")
 
         a_ptrs += BLOCK_K * stride_ak
         q_ptrs += BLOCK_K * stride_qk

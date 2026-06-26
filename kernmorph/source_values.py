@@ -453,7 +453,7 @@ class SourceValueGraph:
         store = _first_store_with_resolved_pointer(post_loop_statements)
         if store is None:
             return None
-        store_call, _ = store
+        store_call, store_pointer = store
         store_id = get_source_node_id(store_call) or f"kernel:{kernel_name}/body/store"
 
         kernel_param_by_external_arg = _kernel_param_by_external_arg_map(self.source_program, kernel_name)
@@ -462,25 +462,26 @@ class SourceValueGraph:
         input_edges: list[SourceValueEdge] = []
         loop_statements = list(loop.body)
         for index, stmt in enumerate(loop_statements):
-            if not isinstance(stmt, py_ast.AugAssign):
+            update = _loop_accumulator_update(stmt)
+            if update is None:
                 continue
-            if not isinstance(stmt.target, py_ast.Name) or not isinstance(stmt.value, py_ast.Call):
-                continue
+            accumulator_name, call = update
 
             source_statements = [*pre_loop_statements, *loop_statements[:index]]
             accumulator_node_id = get_source_node_id(stmt) or f"kernel:{kernel_name}/body/loop:acc"
             output_edge = _source_output_edge(
                 kernel_name,
-                stmt.target.id,
+                accumulator_name,
                 accumulator_node_id,
                 store_id,
                 store_call,
+                store_pointer,
                 kernel_param_by_external_arg,
             )
             if output_edge is None:
                 continue
 
-            for arg in stmt.value.args:
+            for arg in call.args:
                 edge = _source_call_arg_edge(
                     kernel_name,
                     stmt,
@@ -503,6 +504,31 @@ class SourceValueGraph:
 
 def build_source_value_graph(source_program: SourceProgram) -> SourceValueGraph:
     return SourceValueGraph(source_program)
+
+
+def _loop_accumulator_update(stmt: py_ast.stmt) -> tuple[str, py_ast.Call] | None:
+    if isinstance(stmt, py_ast.AugAssign):
+        if isinstance(stmt.target, py_ast.Name) and isinstance(stmt.value, py_ast.Call):
+            return stmt.target.id, stmt.value
+        return None
+    if not isinstance(stmt, py_ast.Assign) or len(stmt.targets) != 1:
+        return None
+    target = stmt.targets[0]
+    if not isinstance(target, py_ast.Name) or not isinstance(stmt.value, py_ast.Call):
+        return None
+    if not _call_mentions_accumulator(stmt.value, target.id):
+        return None
+    return target.id, stmt.value
+
+
+def _call_mentions_accumulator(call: py_ast.Call, accumulator_name: str) -> bool:
+    for keyword in call.keywords:
+        if keyword.arg == "acc" and isinstance(keyword.value, py_ast.Name) and keyword.value.id == accumulator_name:
+            return True
+    return any(
+        isinstance(node, py_ast.Name) and isinstance(node.ctx, py_ast.Load) and node.id == accumulator_name
+        for node in py_ast.walk(call)
+    )
 
 
 def _build_ssa_function_graph(
@@ -736,6 +762,7 @@ def _source_call_arg_edge(
         kernel_name=kernel_name,
         slot=SourceValueSlot(
             producer_node_id=node_id,
+            consumer_node_id=node_id,
             slot_node_id=slot_node_id,
             value_name=_unparse_expr(value_expr),
             value_expr=value_expr,
@@ -753,10 +780,11 @@ def _source_output_edge(
     accumulator_node_id: SourceNodeId,
     store_id: SourceNodeId,
     store_call: py_ast.Call,
+    store_pointer: py_ast.expr,
     kernel_param_by_external_arg: dict[str, str],
 ) -> SourceValueEdge | None:
     try:
-        axis_exprs = tuple(_source_kernel_store_axis_exprs(store_call))
+        axis_exprs = tuple(_source_kernel_store_axis_exprs(store_pointer))
     except ValueError:
         return None
     return SourceValueEdge(
@@ -786,7 +814,7 @@ def _source_value_axis_exprs(
         value = env.get(node.id)
         if value is None:
             continue
-        axes = _axis_exprs_from_loaded_value(value)
+        axes = _axis_exprs_from_loaded_value(_resolve_expr_aliases(value, env))
         if len(axes) >= 2:
             return axes
     raise ValueError("cannot infer source value axes")
@@ -805,11 +833,8 @@ def _axis_exprs_from_loaded_value(expr: py_ast.expr) -> list[py_ast.expr]:
     return []
 
 
-def _source_kernel_store_axis_exprs(store_call: py_ast.Call) -> list[py_ast.expr]:
-    if not store_call.args:
-        raise ValueError("cannot find tl.store pointer")
-    pointer = copy.deepcopy(store_call.args[0])
-    offset = _pointer_offset(pointer)
+def _source_kernel_store_axis_exprs(store_pointer: py_ast.expr) -> list[py_ast.expr]:
+    offset = _pointer_offset(copy.deepcopy(store_pointer))
     if offset is None:
         raise ValueError("cannot recover store offset")
     axes = _axis_exprs_from_offset(offset)
@@ -838,7 +863,7 @@ def _is_axis_coordinate_expr(expr: py_ast.expr) -> bool:
     if isinstance(expr, py_ast.Subscript):
         return True
     if isinstance(expr, py_ast.Name):
-        return not expr.id.isupper()
+        return not expr.id.isupper() and not expr.id.startswith("stride")
     return False
 
 

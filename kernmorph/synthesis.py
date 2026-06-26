@@ -2317,6 +2317,7 @@ def _pointwise_source_kernel_loop_program_groups(
         for input_edge in flow.input_edges:
             if input_edge.placement != "replace_expr":
                 continue
+            continuation_scale = _source_value_flow_continuation_scale(inputs, flow.output_edge)
             pre_splice = _build_source_value_edge_splice(
                 inputs,
                 lowering,
@@ -2325,7 +2326,19 @@ def _pointwise_source_kernel_loop_program_groups(
                 pre_helper_name,
                 input_edge,
                 stage_role="source_input",
+                output_scale=continuation_scale,
             )
+            pre_options = [_SpliceOption((pre_splice,))]
+            if input_edge.slot.consumer_node_id is not None and input_edge.slot.slot_node_id is not None:
+                temp_name = _fresh_multi_use_temp_name(
+                    inputs,
+                    input_edge.kernel_name,
+                    lowering_index,
+                    input_edge.slot.slot_node_id,
+                )
+                temp_splice = _materialize_source_value_edge_splice(pre_splice, input_edge, temp_name)
+                rewrite_splice = _build_multi_use_rewrite_splice(lowering, input_edge.slot, temp_name)
+                pre_options.insert(0, _SpliceOption((temp_splice, rewrite_splice)))
             emitted = True
             yield _LoweringSpliceGroup(
                 group_key=(lowering_index, splice_index),
@@ -2333,7 +2346,7 @@ def _pointwise_source_kernel_loop_program_groups(
                 lowering=lowering,
                 computation=pre_computation,
                 helper_functions=(pre_helper,),
-                options=(_SpliceOption((pre_splice,)),),
+                options=tuple(pre_options),
             )
             splice_index += 1
 
@@ -2369,6 +2382,7 @@ def _build_source_value_edge_splice(
     helper_name: str,
     edge: SourceValueEdge,
     stage_role: str,
+    output_scale: ast.expr | None = None,
 ) -> DeltaSplice:
     helper_args = [ast.Name(id=placeholder, ctx=ast.Load()) for placeholder in _helper_parameter_names(computation)]
     bindings, kernel_arguments = _source_value_edge_stage_bindings(
@@ -2393,9 +2407,16 @@ def _build_source_value_edge_splice(
         }
         output_name = edge.slot.value_name
     slot = _source_value_edge_slot(edge, kernel_arguments)
+    helper_call: ast.expr = ast.Call(func=ast.Name(id=helper_name, ctx=ast.Load()), args=helper_args, keywords=[])
+    if output_scale is not None:
+        helper_call = ast.BinOp(
+            left=helper_call,
+            op=ast.Div(),
+            right=copy.deepcopy(output_scale),
+        )
     statement = ast.Assign(
         targets=[ast.Name(id="__slot_output", ctx=ast.Store())],
-        value=ast.Call(func=ast.Name(id=helper_name, ctx=ast.Load()), args=helper_args, keywords=[]),
+        value=helper_call,
     )
     return DeltaSplice(
         cut=SourceCut(
@@ -2413,6 +2434,97 @@ def _build_source_value_edge_splice(
             "helper": helper_name,
         },
     )
+
+
+def _materialize_source_value_edge_splice(
+    splice: DeltaSplice,
+    edge: SourceValueEdge,
+    temp_name: str,
+) -> DeltaSplice:
+    bindings = {
+        "__slot_output": ast.Name(id=temp_name, ctx=ast.Store()),
+        **{name: copy.deepcopy(expr) for name, expr in splice.bindings.items() if name != "__slot_output"},
+    }
+    statements = tuple(copy.deepcopy(stmt) for stmt in splice.fragment.statements)
+    if edge.placement == "replace_expr" and edge.slot.value_expr is not None:
+        statements = tuple(_cast_fragment_output_to_source_value(stmt, edge.slot.value_expr) for stmt in statements)
+    return DeltaSplice(
+        cut=SourceCut(
+            slot=SourceValueSlot(
+                producer_node_id=edge.slot.producer_node_id,
+                consumer_node_id=edge.slot.consumer_node_id,
+                slot_node_id=edge.slot.slot_node_id,
+                value_name=temp_name,
+                value_expr=copy.deepcopy(edge.slot.value_expr),
+                placement="before_consumer",
+                kernel_arguments=splice.cut.slot.kernel_arguments,
+            ),
+            input_holes=splice.cut.input_holes,
+            placement="before_consumer",
+        ),
+        fragment=DeltaFragment(statements=statements, output_name=temp_name),
+        bindings=bindings,
+        metadata={**splice.metadata, "materialized": True},
+    )
+
+
+def _cast_fragment_output_to_source_value(stmt: ast.stmt, source_value: ast.expr) -> ast.stmt:
+    if not isinstance(stmt, ast.Assign):
+        return stmt
+    stmt = copy.deepcopy(stmt)
+    stmt.value = ast.Call(
+        func=ast.Attribute(value=stmt.value, attr="to", ctx=ast.Load()),
+        args=[
+            ast.Attribute(
+                value=copy.deepcopy(source_value),
+                attr="dtype",
+                ctx=ast.Load(),
+            )
+        ],
+        keywords=[],
+    )
+    return stmt
+
+
+def _source_value_flow_continuation_scale(
+    inputs: SynthesisInputs,
+    output_edge: SourceValueEdge,
+) -> ast.expr | None:
+    consumer_node_id = output_edge.slot.consumer_node_id
+    if consumer_node_id is None:
+        return None
+    function_name = _source_function_name_for_node(inputs.source_program, consumer_node_id)
+    if function_name is None:
+        return None
+    function = inputs.source_program.functions.get(function_name)
+    if function is None:
+        return None
+    producer_node_id = output_edge.slot.producer_node_id
+    value_name = output_edge.slot.value_name
+    statements = list(_statements_in_execution_order(function.node.body))
+    in_window = False
+    for stmt in statements:
+        node_id = get_source_node_id(stmt)
+        if node_id == producer_node_id:
+            in_window = True
+            continue
+        if node_id == consumer_node_id:
+            return None
+        if not in_window:
+            continue
+        scale = _direct_assignment_scale(stmt, value_name)
+        if scale is not None:
+            return scale
+    return None
+
+
+def _direct_assignment_scale(stmt: ast.stmt, value_name: str) -> ast.expr | None:
+    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        return None
+    target = stmt.targets[0]
+    if not isinstance(target, ast.Name) or target.id != value_name:
+        return None
+    return _direct_value_scale_expr(stmt.value, value_name)
 
 
 def _source_value_edge_slot(
@@ -2474,16 +2586,19 @@ def _source_value_edge_stage_bindings(
             bindings[placeholder] = copy.deepcopy(source_expr)
         else:
             arg_name, kernel_argument = _kernel_arg_for_source_value_edge_external_tensor(inputs, edge, external_arg)
+            bind_shape_arguments = kernel_argument is not None
             if kernel_argument is not None:
                 kernel_arguments.append(kernel_argument)
             input_shape = _input_buffer_shape_from_buffers(lowering, input_buffers, buffer)
-            kernel_arguments.extend(_external_tensor_shape_kernel_arguments(edge.kernel_name, arg_name, input_shape))
+            if bind_shape_arguments:
+                kernel_arguments.extend(_external_tensor_shape_kernel_arguments(edge.kernel_name, arg_name, input_shape))
             bindings[placeholder] = _external_tensor_load_expr(
                 computation.value,
                 buffer,
                 arg_name,
                 index_bindings,
                 input_shape,
+                bind_shape_arguments=bind_shape_arguments,
             )
     if not bindings:
         raise UnsupportedSynthesisError("source value edge could not bind any stage inputs")
@@ -4404,6 +4519,7 @@ def _external_tensor_load_expr(
     arg_name: str,
     index_bindings: dict[str, ast.expr],
     input_shape: tuple[int, ...] = (),
+    bind_shape_arguments: bool = True,
 ) -> ast.expr:
     indexes = _load_index_exprs_for_buffer(expr, buffer)
     if not indexes:
@@ -4416,7 +4532,9 @@ def _external_tensor_load_expr(
         if key in seen:
             continue
         seen.add(key)
-        index_exprs.append(_replace_tensor_stride_constants(index_expr, arg_name, input_shape))
+        if bind_shape_arguments:
+            index_expr = _replace_tensor_stride_constants(index_expr, arg_name, input_shape)
+        index_exprs.append(index_expr)
     if len(index_exprs) != 1:
         raise UnsupportedSynthesisError(f"external delta input {buffer!r} uses multiple load indexes")
     return ast.Call(
