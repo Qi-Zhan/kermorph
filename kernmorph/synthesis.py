@@ -4039,16 +4039,15 @@ def _row_major_constant_axis_offsets(
     strides: tuple[int, ...],
     index_source: str,
 ) -> tuple[int, ...]:
-    if constant < 0:
-        raise UnsupportedSynthesisError(f"negative affine index constants are not supported yet: {index_source!r}")
-    remaining = constant
+    sign = -1 if constant < 0 else 1
+    remaining = abs(constant)
     offsets: list[int] = []
     for dim, stride in zip(shape, strides, strict=True):
         offset = remaining // stride
         remaining %= stride
         if offset >= dim:
             raise UnsupportedSynthesisError(f"affine index constant exceeds shape {shape}: {index_source!r}")
-        offsets.append(offset)
+        offsets.append(sign * offset)
     return tuple(offsets)
 
 
@@ -4066,7 +4065,9 @@ def _validate_axis_offsets_do_not_carry(
         extent = _static_int(var_ranges.get(binding.symbol))
         if extent is None:
             raise UnsupportedSynthesisError(f"cannot prove affine index constant is axis-local: {index_source!r}")
-        if extent + binding.offset > shape[axis]:
+        if binding.offset > 0 and extent + binding.offset > shape[axis]:
+            raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
+        if binding.offset < 0 and abs(binding.offset) >= shape[axis]:
             raise UnsupportedSynthesisError(f"affine index constant may carry across tensor axes: {index_source!r}")
 
 
@@ -4100,8 +4101,10 @@ def _dynamic_tensor_offset(
 
 def _axis_coordinate_expr(binding: _TensorAxisBinding, context: _TritonStageContext) -> ast.expr:
     coord = copy.deepcopy(context.symbols[binding.symbol].expr)
-    if binding.offset:
+    if binding.offset > 0:
         coord = ast.BinOp(left=coord, op=ast.Add(), right=ast.Constant(value=binding.offset))
+    elif binding.offset < 0:
+        coord = ast.BinOp(left=coord, op=ast.Sub(), right=ast.Constant(value=abs(binding.offset)))
     return coord
 
 
@@ -4138,9 +4141,23 @@ def _combined_axis_mask(axis_bindings: list[_TensorAxisBinding], context: _Trito
 
 def _axis_mask_expr(binding: _TensorAxisBinding, context: _TritonStageContext) -> ast.expr | None:
     stage_symbol = context.symbols[binding.symbol]
-    if stage_symbol.mask is None:
+    masks: list[ast.expr] = []
+    if stage_symbol.mask is not None:
+        masks.append(copy.deepcopy(stage_symbol.mask))
+    if binding.offset < 0:
+        masks.append(
+            ast.Compare(
+                left=_axis_coordinate_expr(binding, context),
+                ops=[ast.GtE()],
+                comparators=[ast.Constant(value=0)],
+            )
+        )
+    if not masks:
         return None
-    return copy.deepcopy(stage_symbol.mask)
+    result = masks[0]
+    for mask in masks[1:]:
+        result = ast.BinOp(left=result, op=ast.BitAnd(), right=mask)
+    return result
 
 
 def _row_major_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
