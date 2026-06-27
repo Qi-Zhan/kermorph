@@ -119,23 +119,25 @@ def _maybe_make_tensor_desc(desc_or_ptr, shape, strides, block_shape):
 
 @triton.autotune(configs=list(filter(keep, configs)), key=['N_CTX', 'HEAD_DIM', 'FP8_OUTPUT', 'warp_specialize'], prune_configs_by={'early_config_prune': prune_invalid_configs})
 @triton.jit
-def _attn_fwd(sm_scale, M, Z, H, desc_q, desc_k, desc_v, desc_o, __km_scalar_params_mask_question_length, __km_scalar_seq_len, N_CTX, HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FP8_OUTPUT: tl.constexpr, warp_specialize: tl.constexpr, IS_HOPPER: tl.constexpr):
+def _attn_fwd(sm_scale, M, Z, Q_H, KV_H, desc_q, desc_k, desc_v, desc_o, __km_scalar_params_mask_question_length, __km_scalar_seq_len, N_CTX, GROUP_SIZE: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, FP8_OUTPUT: tl.constexpr, warp_specialize: tl.constexpr, IS_HOPPER: tl.constexpr):
     dtype = tl.float8e5 if FP8_OUTPUT else tl.float16
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
     off_hz = tl.program_id(1)
-    off_z = off_hz // H
-    off_h = off_hz % H
-    y_dim = Z * H * N_CTX
-    desc_q = _maybe_make_tensor_desc(desc_q, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_M, HEAD_DIM])
+    off_z = off_hz // Q_H
+    off_h = off_hz % Q_H
+    off_kv_h = off_h // GROUP_SIZE
+    qo_y_dim = Z * Q_H * N_CTX
+    kv_y_dim = Z * KV_H * N_CTX
+    desc_q = _maybe_make_tensor_desc(desc_q, shape=[qo_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_M, HEAD_DIM])
     if FP8_OUTPUT:
-        desc_v = _maybe_make_tensor_desc(desc_v, shape=[HEAD_DIM, y_dim], strides=[N_CTX, 1], block_shape=[HEAD_DIM, BLOCK_N])
+        desc_v = _maybe_make_tensor_desc(desc_v, shape=[HEAD_DIM, kv_y_dim], strides=[N_CTX, 1], block_shape=[HEAD_DIM, BLOCK_N])
     else:
-        desc_v = _maybe_make_tensor_desc(desc_v, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_N, HEAD_DIM])
-    desc_k = _maybe_make_tensor_desc(desc_k, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_N, HEAD_DIM])
-    desc_o = _maybe_make_tensor_desc(desc_o, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_M, HEAD_DIM])
-    offset_y = off_z * (N_CTX * H) + off_h * N_CTX
-    qo_offset_y = offset_y + start_m * BLOCK_M
+        desc_v = _maybe_make_tensor_desc(desc_v, shape=[kv_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_N, HEAD_DIM])
+    desc_k = _maybe_make_tensor_desc(desc_k, shape=[kv_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_N, HEAD_DIM])
+    desc_o = _maybe_make_tensor_desc(desc_o, shape=[qo_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1], block_shape=[BLOCK_M, HEAD_DIM])
+    offset_y = off_z * (N_CTX * KV_H) + off_kv_h * N_CTX
+    qo_offset_y = off_z * (N_CTX * Q_H) + off_h * N_CTX + start_m * BLOCK_M
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - 1e+20
@@ -269,6 +271,11 @@ class _attention(torch.autograd.Function):
         HEAD_DIM_V = v.shape[-1]
         assert HEAD_DIM_Q == HEAD_DIM_K and HEAD_DIM_K == HEAD_DIM_V
         assert HEAD_DIM_K in {16, 32, 64, 128, 256}
+        assert q.shape[0] == k.shape[0] and k.shape[0] == v.shape[0]
+        assert q.shape[2] == k.shape[2] and k.shape[2] == v.shape[2]
+        assert k.shape[1] == v.shape[1]
+        assert q.shape[1] % k.shape[1] == 0
+        kv_group_size = q.shape[1] // k.shape[1]
         o = torch.empty_like(q)
         extra_kern_args = {}
         if is_hip():
@@ -276,15 +283,16 @@ class _attention(torch.autograd.Function):
             extra_kern_args = {'waves_per_eu': waves_per_eu, 'allow_flush_denorm': True}
         M = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=torch.float32)
         if supports_host_descriptor() and (not (is_hopper() and warp_specialize)):
-            y_dim = q.shape[0] * q.shape[1] * q.shape[2]
+            qo_y_dim = q.shape[0] * q.shape[1] * q.shape[2]
+            kv_y_dim = k.shape[0] * k.shape[1] * k.shape[2]
             dummy_block = [1, 1]
-            desc_q = TensorDescriptor(q, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_q = TensorDescriptor(q, shape=[qo_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
             if q.dtype == torch.float8_e5m2:
-                desc_v = TensorDescriptor(v, shape=[HEAD_DIM_K, y_dim], strides=[q.shape[2], 1], block_shape=dummy_block)
+                desc_v = TensorDescriptor(v, shape=[HEAD_DIM_K, kv_y_dim], strides=[q.shape[2], 1], block_shape=dummy_block)
             else:
-                desc_v = TensorDescriptor(v, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
-            desc_k = TensorDescriptor(k, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
-            desc_o = TensorDescriptor(o, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+                desc_v = TensorDescriptor(v, shape=[kv_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_k = TensorDescriptor(k, shape=[kv_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_o = TensorDescriptor(o, shape=[qo_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
         else:
             desc_q = q
             desc_v = v
@@ -303,7 +311,7 @@ class _attention(torch.autograd.Function):
                 extra_kern_args['maxnreg'] = 168
             else:
                 extra_kern_args['maxnreg'] = 80
-        _attn_fwd[grid](sm_scale, M, q.shape[0], q.shape[1], desc_q, desc_k, desc_v, desc_o, __km_scalar_params_mask_question_length, int(q.shape[2]), N_CTX=q.shape[2], HEAD_DIM=HEAD_DIM_K, FP8_OUTPUT=q.dtype == torch.float8_e5m2, warp_specialize=warp_specialize, IS_HOPPER=is_hopper(), **extra_kern_args)
+        _attn_fwd[grid](sm_scale, M, q.shape[0], q.shape[1], k.shape[1], desc_q, desc_k, desc_v, desc_o, __km_scalar_params_mask_question_length, int(q.shape[2]), N_CTX=q.shape[2], GROUP_SIZE=kv_group_size, HEAD_DIM=HEAD_DIM_K, FP8_OUTPUT=q.dtype == torch.float8_e5m2, warp_specialize=warp_specialize, IS_HOPPER=is_hopper(), **extra_kern_args)
         ctx.save_for_backward(q, k, v, o, M)
         ctx.sm_scale = sm_scale
         ctx.HEAD_DIM = HEAD_DIM_K
@@ -452,12 +460,6 @@ def generated_kernel(q, k, v, params):
         v = v.to(torch.float16)
     batch, heads, seq_len, head_dim = (int(dim) for dim in q.shape)
     sm_scale = 1.0 / head_dim ** 0.5
-    if k.shape[1] != q.shape[1]:
-        if q.shape[1] % k.shape[1] != 0:
-            raise ValueError('q heads must be a multiple of kv heads')
-        __kernmorph_kv_repeats = q.shape[1] // k.shape[1]
-        k = k.repeat_interleave(__kernmorph_kv_repeats, dim=1)
-        v = v.repeat_interleave(__kernmorph_kv_repeats, dim=1)
     __kernmorph_result = attention(q, k, v, sm_scale, params['mask']['question_length'], False)
     if __kernmorph_output_dtype is not None and hasattr(__kernmorph_result, 'dtype') and (__kernmorph_result.dtype != __kernmorph_output_dtype):
         __kernmorph_result = __kernmorph_result.to(__kernmorph_output_dtype)

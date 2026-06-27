@@ -161,7 +161,8 @@ def _maybe_make_tensor_desc(desc_or_ptr, shape, strides, block_shape):
                  prune_configs_by={'early_config_prune': prune_invalid_configs})
 @triton.jit
 def _attn_fwd(sm_scale, M,  #
-              Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX,  #
+              Z, Q_H, KV_H, desc_q, desc_k, desc_v, desc_o, N_CTX,  #
+              GROUP_SIZE: tl.constexpr,  #
               HEAD_DIM: tl.constexpr,  #
               BLOCK_M: tl.constexpr,  #
               BLOCK_N: tl.constexpr,  #
@@ -173,25 +174,27 @@ def _attn_fwd(sm_scale, M,  #
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
     off_hz = tl.program_id(1)
-    off_z = off_hz // H
-    off_h = off_hz % H
+    off_z = off_hz // Q_H
+    off_h = off_hz % Q_H
+    off_kv_h = off_h // GROUP_SIZE
 
-    y_dim = Z * H * N_CTX
-    desc_q = _maybe_make_tensor_desc(desc_q, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
+    qo_y_dim = Z * Q_H * N_CTX
+    kv_y_dim = Z * KV_H * N_CTX
+    desc_q = _maybe_make_tensor_desc(desc_q, shape=[qo_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
                                      block_shape=[BLOCK_M, HEAD_DIM])
     if FP8_OUTPUT:
-        desc_v = _maybe_make_tensor_desc(desc_v, shape=[HEAD_DIM, y_dim], strides=[N_CTX, 1],
+        desc_v = _maybe_make_tensor_desc(desc_v, shape=[HEAD_DIM, kv_y_dim], strides=[N_CTX, 1],
                                          block_shape=[HEAD_DIM, BLOCK_N])
     else:
-        desc_v = _maybe_make_tensor_desc(desc_v, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
+        desc_v = _maybe_make_tensor_desc(desc_v, shape=[kv_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
                                          block_shape=[BLOCK_N, HEAD_DIM])
-    desc_k = _maybe_make_tensor_desc(desc_k, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
+    desc_k = _maybe_make_tensor_desc(desc_k, shape=[kv_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
                                      block_shape=[BLOCK_N, HEAD_DIM])
-    desc_o = _maybe_make_tensor_desc(desc_o, shape=[y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
+    desc_o = _maybe_make_tensor_desc(desc_o, shape=[qo_y_dim, HEAD_DIM], strides=[HEAD_DIM, 1],
                                      block_shape=[BLOCK_M, HEAD_DIM])
 
-    offset_y = off_z * (N_CTX * H) + off_h * N_CTX
-    qo_offset_y = offset_y + start_m * BLOCK_M
+    offset_y = off_z * (N_CTX * KV_H) + off_kv_h * N_CTX
+    qo_offset_y = off_z * (N_CTX * Q_H) + off_h * N_CTX + start_m * BLOCK_M
     # initialize offsets
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
@@ -429,6 +432,11 @@ class _attention(torch.autograd.Function):
         HEAD_DIM_V = v.shape[-1]
         assert HEAD_DIM_Q == HEAD_DIM_K and HEAD_DIM_K == HEAD_DIM_V
         assert HEAD_DIM_K in {16, 32, 64, 128, 256}
+        assert q.shape[0] == k.shape[0] and k.shape[0] == v.shape[0]
+        assert q.shape[2] == k.shape[2] and k.shape[2] == v.shape[2]
+        assert k.shape[1] == v.shape[1]
+        assert q.shape[1] % k.shape[1] == 0
+        kv_group_size = q.shape[1] // k.shape[1]
         o = torch.empty_like(q)
         extra_kern_args = {}
         # Tuning for AMD target
@@ -440,18 +448,19 @@ class _attention(torch.autograd.Function):
         # Use device_descriptor for Hopper + warpspec.
         if supports_host_descriptor() and not (is_hopper() and warp_specialize):
             # Note that on Hopper we cannot perform a FP8 dot with a non-transposed second tensor
-            y_dim = q.shape[0] * q.shape[1] * q.shape[2]
+            qo_y_dim = q.shape[0] * q.shape[1] * q.shape[2]
+            kv_y_dim = k.shape[0] * k.shape[1] * k.shape[2]
 
             dummy_block = [1, 1]
-            desc_q = TensorDescriptor(q, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_q = TensorDescriptor(q, shape=[qo_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
             if q.dtype == torch.float8_e5m2:
-                desc_v = TensorDescriptor(v, shape=[HEAD_DIM_K, y_dim], strides=[q.shape[2], 1],
+                desc_v = TensorDescriptor(v, shape=[HEAD_DIM_K, kv_y_dim], strides=[q.shape[2], 1],
                                           block_shape=dummy_block)
             else:
-                desc_v = TensorDescriptor(v, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1],
+                desc_v = TensorDescriptor(v, shape=[kv_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1],
                                           block_shape=dummy_block)
-            desc_k = TensorDescriptor(k, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
-            desc_o = TensorDescriptor(o, shape=[y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_k = TensorDescriptor(k, shape=[kv_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
+            desc_o = TensorDescriptor(o, shape=[qo_y_dim, HEAD_DIM_K], strides=[HEAD_DIM_K, 1], block_shape=dummy_block)
         else:
             desc_q = q
             desc_v = v
@@ -474,9 +483,10 @@ class _attention(torch.autograd.Function):
                 extra_kern_args["maxnreg"] = 80
         _attn_fwd[grid](
             sm_scale, M,  #
-            q.shape[0], q.shape[1],  #
+            q.shape[0], q.shape[1], k.shape[1],  #
             desc_q, desc_k, desc_v, desc_o,  #
             N_CTX=q.shape[2],  #
+            GROUP_SIZE=kv_group_size,  #
             HEAD_DIM=HEAD_DIM_K,  #
             FP8_OUTPUT=q.dtype == torch.float8_e5m2,  #
             warp_specialize=warp_specialize,  #
@@ -542,6 +552,12 @@ def run_kernmorph_source(q, k, v, params):
         v = v.to(torch.float16)
 
     batch, heads, seq_len, head_dim = (int(dim) for dim in q.shape)
+    kv_heads = int(k.shape[1])
+    if int(v.shape[1]) != kv_heads:
+        raise ValueError("k and v must have the same number of KV heads")
+    if heads % kv_heads != 0:
+        raise ValueError("q heads must be a multiple of kv heads")
+    group_size = heads // kv_heads
     block_m = min(8, seq_len)
     block_n = min(8, seq_len, head_dim)
     sm_scale = 1.0 / (head_dim ** 0.5)
@@ -553,11 +569,13 @@ def run_kernmorph_source(q, k, v, params):
         m_buffer,
         batch,
         heads,
+        kv_heads,
         q,
         k,
         v,
         output,
         N_CTX=seq_len,
+        GROUP_SIZE=group_size,
         HEAD_DIM=head_dim,
         BLOCK_M=block_m,
         BLOCK_N=block_n,

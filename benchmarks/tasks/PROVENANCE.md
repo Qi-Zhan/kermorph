@@ -50,6 +50,11 @@ All attention variants share the same upstream source lineage:
 - Upstream snapshot: Triton `v3.4.0` / commit `c817b9b63d40ead1ed023b7663f5ea14f676f4bc`
 - License: Triton upstream MIT-style `LICENSE`
 - Retrieval/audit date for this manifest: `2026-06-21`
+- Local dense-prefill GQA/MQA adaptation: Q/O keep query-head layout, K/V keep
+  KV-head layout, and the Triton kernel maps a query head to
+  `query_head // (query_heads / kv_heads)` instead of relying on wrapper-side
+  `repeat_interleave`. The grouped-head organization follows the same indexing
+  principle used by vLLM's Triton unified attention backend.
 
 Tasks using this source lineage:
 

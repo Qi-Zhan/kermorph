@@ -227,7 +227,6 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         correspondence=correspondence,
         delta_lowerings=lowerings,
         scalar_env=scalar_env,
-        artifact_adapters=_artifact_adapters_for_task(task_dir),
     )
     return PipelineEvidence(
         task_dir=task_dir,
@@ -244,13 +243,6 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         delta_lowerings=lowerings,
         synthesis_inputs=synthesis_inputs,
     )
-
-
-def _artifact_adapters_for_task(task_dir: Path):
-    from benchmarks.lib.artifact_adapters import artifact_adapters_for_task
-
-    return artifact_adapters_for_task(task_dir)
-
 
 def _pipeline_witness_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
