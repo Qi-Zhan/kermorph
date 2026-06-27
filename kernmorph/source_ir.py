@@ -230,6 +230,22 @@ class KernelArgument:
 
 
 @dataclass(frozen=True)
+class LoopDomainInterval:
+    """One source loop interval produced by tile-domain analysis."""
+
+    lo: py_ast.expr | None = None
+    hi: py_ast.expr | None = None
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        if self.lo is not None:
+            result["lo"] = _unparse_fragment_node(self.lo)
+        if self.hi is not None:
+            result["hi"] = _unparse_fragment_node(self.hi)
+        return result
+
+
+@dataclass(frozen=True)
 class LoopDomainRefinement:
     """A source loop bound replacement derived from tile-domain analysis."""
 
@@ -237,6 +253,7 @@ class LoopDomainRefinement:
     new_lo: py_ast.expr | None = None
     new_hi: py_ast.expr | None = None
     new_step: py_ast.expr | None = None
+    intervals: tuple[LoopDomainInterval, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
@@ -247,6 +264,8 @@ class LoopDomainRefinement:
             result["new_hi"] = _unparse_fragment_node(self.new_hi)
         if self.new_step is not None:
             result["new_step"] = _unparse_fragment_node(self.new_step)
+        if self.intervals:
+            result["intervals"] = [interval.summary() for interval in self.intervals]
         if self.metadata:
             result["metadata"] = dict(self.metadata)
         return result
@@ -798,7 +817,9 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 new_body.extend(self._instantiate_splices(self.splices_before.get(node_id, ()), stmt))
 
             if node_id not in self.drop_node_ids:
-                visited = self.visit(stmt)
+                visited = self._visit_split_loop_stmt(stmt, node_id, new_body) if node_id is not None else None
+                if visited is None:
+                    visited = self.visit(stmt)
                 if isinstance(visited, list):
                     new_body.extend(visited)
                 elif visited is not None:
@@ -873,6 +894,148 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 statements.append(py_ast.copy_location(instantiated, anchor))
         return statements
 
+    def _visit_split_loop_stmt(
+        self,
+        stmt: py_ast.stmt,
+        node_id: SourceNodeId,
+        preceding_body: list[py_ast.stmt],
+    ) -> list[py_ast.stmt] | None:
+        if not isinstance(stmt, py_ast.For):
+            return None
+        refinement = self.loop_refinements.get(node_id)
+        if refinement is None or len(refinement.intervals) <= 1:
+            return None
+        if refinement.new_step is not None:
+            return None
+        alias = self._loop_split_lower_alias(stmt, preceding_body)
+        if alias is None:
+            return None
+        lower_alias, original_lower = alias
+        if not isinstance(stmt.iter, py_ast.Call) or _call_name(stmt.iter.func) not in {"tl.range", "range"}:
+            return None
+        args = list(stmt.iter.args)
+        if len(args) < 2:
+            return None
+        step = copy.deepcopy(args[2]) if len(args) >= 3 else py_ast.Constant(value=1)
+        reset_statements = self._loop_split_reset_statements(preceding_body, lower_alias, original_lower)
+        if reset_statements is None:
+            return None
+        visited_body = self._visit_stmt_list(copy.deepcopy(stmt.body))
+        visited_orelse = self._visit_stmt_list(copy.deepcopy(stmt.orelse))
+        ordered_intervals = self._ordered_loop_split_intervals(refinement)
+        if ordered_intervals is None:
+            return None
+        current_end: py_ast.expr | None = None
+        split_statements: list[py_ast.stmt] = []
+        for index, interval in enumerate(ordered_intervals):
+            interval_lo = copy.deepcopy(interval.lo) if interval.lo is not None else copy.deepcopy(args[0])
+            interval_hi = copy.deepcopy(interval.hi) if interval.hi is not None else copy.deepcopy(args[1])
+            if current_end is not None:
+                interval_lo = _maximum_expr(interval_lo, _align_expr_to_step(current_end, step))
+            if index > 0:
+                split_statements.extend(
+                    self._instantiate_loop_split_reset(reset_statements, lower_alias, interval_lo, stmt)
+                )
+                range_lo = py_ast.Name(id=lower_alias, ctx=py_ast.Load())
+            else:
+                range_lo = interval_lo
+            split_loop = copy.deepcopy(stmt)
+            split_loop.target = copy.deepcopy(stmt.target)
+            split_loop.iter = self._range_call_with_bounds(stmt.iter, range_lo, interval_hi, step)
+            split_loop.body = copy.deepcopy(visited_body)
+            split_loop.orelse = copy.deepcopy(visited_orelse)
+            split_statements.append(py_ast.copy_location(split_loop, stmt))
+            current_end = copy.deepcopy(interval_hi)
+        return split_statements
+
+    def _ordered_loop_split_intervals(self, refinement: LoopDomainRefinement) -> tuple[LoopDomainInterval, ...] | None:
+        original_lower_intervals = tuple(interval for interval in refinement.intervals if interval.lo is None)
+        shifted_intervals = tuple(interval for interval in refinement.intervals if interval.lo is not None)
+        if len(original_lower_intervals) != 1:
+            return None
+        return (*original_lower_intervals, *shifted_intervals)
+
+    def _loop_split_reset_statements(
+        self,
+        statements: list[py_ast.stmt],
+        lower_alias: str,
+        original_lower: py_ast.expr,
+    ) -> list[py_ast.stmt] | None:
+        setup_statements = self._latest_lower_alias_setup_statements(statements, lower_alias)
+        if setup_statements is None:
+            return None
+        dependent_names = {lower_alias}
+        changed = True
+        while changed:
+            changed = False
+            for stmt in statements:
+                if any(stmt is existing for existing in setup_statements):
+                    continue
+                loaded = _loaded_names(stmt)
+                if lower_alias not in loaded and not loaded.intersection(dependent_names):
+                    continue
+                assigned = _assigned_names(stmt)
+                if not assigned:
+                    continue
+                setup_statements.append(stmt)
+                dependent_names.update(assigned)
+                changed = True
+        reset_statements = copy.deepcopy(setup_statements)
+        if not self._replace_latest_assignment_to_name(reset_statements, lower_alias, copy.deepcopy(original_lower)):
+            return None
+        return reset_statements
+
+    def _latest_lower_alias_setup_statements(
+        self,
+        statements: list[py_ast.stmt],
+        lower_alias: str,
+    ) -> list[py_ast.stmt] | None:
+        for index in range(len(statements) - 1, -1, -1):
+            stmt = statements[index]
+            if lower_alias not in _assigned_names(stmt):
+                continue
+            if not self._statement_can_reassign_name(stmt, lower_alias):
+                return None
+            return [stmt]
+        return None
+
+    def _statement_can_reassign_name(self, stmt: py_ast.stmt, name: str) -> bool:
+        if isinstance(stmt, py_ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], py_ast.Name) and stmt.targets[0].id == name:
+                return True
+            return self._target_value(stmt.targets[0], stmt.value, name) is not None
+        if isinstance(stmt, py_ast.AnnAssign) and stmt.value is not None:
+            return isinstance(stmt.target, py_ast.Name) and stmt.target.id == name
+        return False
+
+    def _instantiate_loop_split_reset(
+        self,
+        statements: list[py_ast.stmt],
+        lower_alias: str,
+        new_lower: py_ast.expr,
+        anchor: py_ast.stmt,
+    ) -> list[py_ast.stmt]:
+        reset_statements = copy.deepcopy(statements)
+        if not self._replace_latest_assignment_to_name(reset_statements, lower_alias, new_lower):
+            raise ValueError(f"failed to instantiate loop split lower alias reset: {lower_alias}")
+        return [py_ast.copy_location(statement, anchor) for statement in reset_statements]
+
+    def _range_call_with_bounds(
+        self,
+        iter_node: py_ast.Call,
+        lo: py_ast.expr,
+        hi: py_ast.expr,
+        step: py_ast.expr,
+    ) -> py_ast.Call:
+        args = list(iter_node.args)
+        if len(args) == 1:
+            args = [copy.deepcopy(lo), copy.deepcopy(hi), copy.deepcopy(step)]
+        elif len(args) == 2:
+            args = [copy.deepcopy(lo), copy.deepcopy(hi)]
+        else:
+            args = [copy.deepcopy(lo), copy.deepcopy(hi), copy.deepcopy(step), *copy.deepcopy(args[3:])]
+        return py_ast.Call(func=copy.deepcopy(iter_node.func), args=args, keywords=copy.deepcopy(iter_node.keywords))
+
     def _apply_loop_refinement(
         self,
         iter_node: py_ast.expr,
@@ -941,6 +1104,19 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 )
             available_names.update(_statement_block_assigned_names(stmt))
         return available_names
+
+    def _loop_split_lower_alias(
+        self,
+        stmt: py_ast.For,
+        preceding_body: list[py_ast.stmt],
+    ) -> tuple[str, py_ast.expr] | None:
+        if not isinstance(stmt.iter, py_ast.Call) or _call_name(stmt.iter.func) not in {"tl.range", "range"}:
+            return None
+        args = list(stmt.iter.args)
+        if len(args) < 2 or not isinstance(args[0], py_ast.Name):
+            return None
+        original_value = self._latest_assignment_value(preceding_body, args[0].id)
+        return args[0].id, copy.deepcopy(args[0]) if original_value is None else original_value
 
     def _loop_lower_bound_alias(
         self,
@@ -1442,6 +1618,41 @@ def _loaded_names(node: py_ast.AST) -> set[str]:
         if isinstance(child, py_ast.Name) and isinstance(child.ctx, py_ast.Load)
         and child.id not in _BUILTIN_NAMES
     }
+
+
+def _parse_expr(source: str) -> py_ast.expr:
+    return py_ast.parse(source, mode="eval").body
+
+
+def _maximum_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
+    return py_ast.Call(
+        func=_parse_expr("tl.maximum"),
+        args=[copy.deepcopy(lhs), copy.deepcopy(rhs)],
+        keywords=[],
+    )
+
+
+def _align_expr_to_step(expr: py_ast.expr, step: py_ast.expr) -> py_ast.expr:
+    if _is_one(step):
+        return copy.deepcopy(expr)
+    numerator = py_ast.BinOp(
+        left=copy.deepcopy(expr),
+        op=py_ast.Add(),
+        right=py_ast.BinOp(
+            left=copy.deepcopy(step),
+            op=py_ast.Sub(),
+            right=py_ast.Constant(value=1),
+        ),
+    )
+    return py_ast.BinOp(
+        left=py_ast.BinOp(left=numerator, op=py_ast.FloorDiv(), right=copy.deepcopy(step)),
+        op=py_ast.Mult(),
+        right=copy.deepcopy(step),
+    )
+
+
+def _is_one(expr: py_ast.expr) -> bool:
+    return isinstance(expr, py_ast.Constant) and expr.value == 1
 
 
 def _replace_loaded_name(expr: py_ast.expr, name: str, replacement: py_ast.expr) -> py_ast.expr:

@@ -47,7 +47,42 @@ def _attn_fwd_inner(acc, l_i, m_i, q, desc_k, desc_v, offset_y, __km_scalar_para
         offsetv_y = offset_y * HEAD_DIM + lo
     else:
         offsetv_y = offset_y + lo
-    for start_n in tl.range(lo, tl.maximum(tl.minimum(hi, start_m * BLOCK_M + BLOCK_M), tl.minimum(hi, __km_scalar_params_mask_global_tokens + 1 - 1)), BLOCK_N, warp_specialize=warp_specialize):
+    for start_n in tl.range(lo, tl.minimum(hi, __km_scalar_params_mask_global_tokens + 1 - 1), BLOCK_N, warp_specialize=warp_specialize):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        k = desc_k.load([offsetk_y, 0]).T
+        qk = tl.dot(q, k)
+        qk = _kernmorph_delta_0(qk, offs_m[:, None], start_n + offs_n[None, :], __km_scalar_params_mask_global_tokens, __km_scalar_params_mask_window_size, __km_scalar_seq_len)
+        m_ij = tl.maximum(m_i, tl.max(qk, 1) * qk_scale)
+        qk = qk * qk_scale - m_ij[:, None]
+        p = tl.math.exp2(qk)
+        alpha = tl.math.exp2(m_i - m_ij)
+        l_ij = tl.sum(p, 1)
+        if not IS_HOPPER and warp_specialize and (BLOCK_M == 128) and (HEAD_DIM == 128):
+            BM: tl.constexpr = acc.shape[0]
+            BN: tl.constexpr = acc.shape[1]
+            acc0, acc1 = acc.reshape([BM, 2, BN // 2]).permute(0, 2, 1).split()
+            acc0 = acc0 * alpha[:, None]
+            acc1 = acc1 * alpha[:, None]
+            acc = tl.join(acc0, acc1).permute(0, 2, 1).reshape([BM, BN])
+        else:
+            acc = acc * alpha[:, None]
+        if dtype == tl.float8e5:
+            v = desc_v.load([0, offsetv_y]).T
+        else:
+            v = desc_v.load([offsetv_y, 0])
+        p = p.to(dtype)
+        acc = tl.dot(p, v, acc)
+        l_i = l_i * alpha + l_ij
+        m_i = m_ij
+        offsetk_y += BLOCK_N
+        offsetv_y += BLOCK_N
+    lo, hi = (tl.maximum(tl.maximum(lo, start_m * BLOCK_M + 0 - __km_scalar_params_mask_window_size - BLOCK_N + 2), (tl.minimum(hi, __km_scalar_params_mask_global_tokens + 1 - 1) + (BLOCK_N - 1)) // BLOCK_N * BLOCK_N), N_CTX)
+    offsetk_y = offset_y + lo
+    if dtype == tl.float8e5:
+        offsetv_y = offset_y * HEAD_DIM + lo
+    else:
+        offsetv_y = offset_y + lo
+    for start_n in tl.range(lo, tl.minimum(hi, start_m * BLOCK_M + BLOCK_M), BLOCK_N, warp_specialize=warp_specialize):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         k = desc_k.load([offsetk_y, 0]).T
         qk = tl.dot(q, k)

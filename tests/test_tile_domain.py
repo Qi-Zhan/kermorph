@@ -82,6 +82,13 @@ def test_tile_domain_unions_or_branch_bounds(tmp_path):
         "tl.maximum(tl.minimum(64, start_m * BLOCK_M + BLOCK_M), "
         "tl.minimum(64, GLOBAL + 1 - 1))"
     )
+    assert len(refinements[0].intervals) == 2
+    assert ast.unparse(ast.fix_missing_locations(refinements[0].intervals[0].hi)) == (
+        "tl.minimum(64, start_m * BLOCK_M + BLOCK_M)"
+    )
+    assert ast.unparse(ast.fix_missing_locations(refinements[0].intervals[1].hi)) == (
+        "tl.minimum(64, GLOBAL + 1 - 1)"
+    )
 
 
 def test_tile_domain_does_not_shrink_or_with_unknown_branch(tmp_path):

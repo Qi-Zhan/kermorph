@@ -5,7 +5,13 @@ import copy
 from dataclasses import dataclass
 from typing import Iterable
 
-from kernmorph.source_ir import LoopDomainRefinement, SourceNodeId, SourceProgram, get_source_node_id
+from kernmorph.source_ir import (
+    LoopDomainInterval,
+    LoopDomainRefinement,
+    SourceNodeId,
+    SourceProgram,
+    get_source_node_id,
+)
 
 
 class UnsupportedTileDomainRefinementError(RuntimeError):
@@ -304,6 +310,7 @@ def _merge_refinements(
         new_lo=new_lo,
         new_hi=new_hi,
         new_step=rhs.new_step or lhs.new_step,
+        intervals=(),
         metadata=metadata,
     )
 
@@ -338,7 +345,15 @@ def _union_refinements(
         new_lo=new_lo,
         new_hi=new_hi,
         new_step=refinements[-1].new_step,
+        intervals=tuple(_refinement_interval(refinement) for refinement in refinements),
         metadata=metadata,
+    )
+
+
+def _refinement_interval(refinement: LoopDomainRefinement) -> LoopDomainInterval:
+    return LoopDomainInterval(
+        lo=copy.deepcopy(refinement.new_lo),
+        hi=copy.deepcopy(refinement.new_hi),
     )
 
 
@@ -840,7 +855,9 @@ def _collect_scope_names_until(
 
 
 def _refinement_is_in_scope(refinement: LoopDomainRefinement, scope_names: set[str]) -> bool:
-    for expr in (refinement.new_lo, refinement.new_hi, refinement.new_step):
+    expressions = [refinement.new_lo, refinement.new_hi, refinement.new_step]
+    expressions.extend(expr for interval in refinement.intervals for expr in (interval.lo, interval.hi))
+    for expr in expressions:
         if expr is not None and not _loaded_names(expr) <= scope_names:
             return False
     return True

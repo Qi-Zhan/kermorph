@@ -4,6 +4,7 @@ from kernmorph.source_ir import (
     DeltaFragment,
     DeltaSplice,
     KernelArgument,
+    LoopDomainInterval,
     LoopDomainRefinement,
     SourceCut,
     SourceValueHole,
@@ -282,6 +283,72 @@ def run_kernmorph_source(x, params):
         "BLOCK_N, warp_specialize=False):"
     ) in rendered
     assert "offset_y = lo" in rendered
+
+
+
+def test_render_candidate_source_splits_multi_interval_loop_and_resets_alias_setup(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(N_CTX: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    start_m = tl.program_id(0)
+    lo, hi = (0, N_CTX)
+    offset_y = lo
+    for start_n in tl.range(lo, hi, BLOCK_N, warp_specialize=False):
+        qk = start_n + offset_y
+    return
+
+
+def run_kernmorph_source(x, params):
+    _kernel[(1,)](x.numel(), BLOCK_M=16, BLOCK_N=16)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    loop_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "loop" and info.name == "start_n"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            loop_refinements=(
+                LoopDomainRefinement(
+                    loop_node_id=loop_id,
+                    new_hi=ast.parse("tl.maximum(GLOBAL, start_m * BLOCK_M + BLOCK_M)", mode="eval").body,
+                    intervals=(
+                        LoopDomainInterval(
+                            hi=ast.parse("GLOBAL", mode="eval").body,
+                        ),
+                        LoopDomainInterval(
+                            lo=ast.parse("start_m * BLOCK_M - WINDOW", mode="eval").body,
+                            hi=ast.parse("start_m * BLOCK_M + BLOCK_M", mode="eval").body,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "for start_n in tl.range(lo, GLOBAL, BLOCK_N, warp_specialize=False):" in rendered
+    assert "lo, hi = (tl.maximum(start_m * BLOCK_M - WINDOW, (GLOBAL + (BLOCK_N - 1)) // BLOCK_N * BLOCK_N), N_CTX)" in rendered
+    assert rendered.count("offset_y = lo") == 2
+    second_reset = rendered.index("lo, hi = (tl.maximum(start_m * BLOCK_M - WINDOW")
+    assert rendered.index("offset_y = lo", second_reset) > second_reset
+    assert (
+        "for start_n in tl.range(lo, start_m * BLOCK_M + BLOCK_M, BLOCK_N, "
+        "warp_specialize=False):"
+    ) in rendered
 
 
 def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):

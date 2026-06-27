@@ -587,6 +587,107 @@ def run_kernmorph_source(q, k, params):
     )
 
 
+
+def test_loop_domain_splits_or_predicate_into_multiple_ranges(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(q, k, start_m, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    row_offsets = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offsets = tl.arange(0, BLOCK_N)
+    lo, hi = (0, 64)
+    offset_y = lo
+    acc = tl.zeros([8, 16], dtype=tl.float32)
+    for block_start in tl.range(lo, hi, BLOCK_N):
+        qk = tl.dot(q, k)
+        m_ij = tl.max(qk + offset_y, 1)
+    return m_ij
+
+
+def run_kernmorph_source(q, k, params):
+    return q
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    qk_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "qk"
+    )
+    acc_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "acc"
+    )
+    row_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "row_offsets"
+    )
+    col_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "col_offsets"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("row_offsets", row_offsets_id, "_kernel", (8,)),
+            _snapshot("col_offsets", col_offsets_id, "_kernel", (8,)),
+            _snapshot("acc", acc_id, "_kernel", (8, 16)),
+            _snapshot(
+                "qk",
+                qk_id,
+                "_kernel",
+                (8, 8),
+                loop_vars={"block_start": 0, "BLOCK_M": 8, "BLOCK_N": 8},
+            ),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="mul",
+                    source_node_id=acc_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "acc"},
+                )
+            ]
+        ),
+        delta_lowerings=(_global_sliding_delta_lowering(),),
+    )
+
+    rendered_candidates = [
+        render_candidate_source(source_program, patch, function_name="generated_kernel")
+        for patch in enumerate_synthesis_patches(inputs, function_name="generated_kernel")
+    ]
+
+    assert any(
+        "for block_start in tl.range(lo, tl.minimum(hi, 4 + 1 - 1), BLOCK_N):" in rendered
+        and "lo, hi = (tl.maximum(tl.maximum(lo, start_m * BLOCK_M + 0 - 8 - BLOCK_N + 2), "
+        "(tl.minimum(hi, 4 + 1 - 1) + (BLOCK_N - 1)) // BLOCK_N * BLOCK_N), 64)"
+        in rendered
+        and rendered.count("offset_y = lo") == 2
+        and "offset_y = lo" in rendered[rendered.index("lo, hi = (tl.maximum") :]
+        and "for block_start in tl.range(lo, tl.minimum(hi, start_m * BLOCK_M + BLOCK_M), BLOCK_N):"
+        in rendered
+        for rendered in rendered_candidates
+    )
+
+
 def test_elementwise_delta_can_bind_higher_rank_source_slot_without_semantic_indexes(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
@@ -1371,6 +1472,26 @@ def _causal_delta_lowering() -> DeltaLowering:
     )
 
 
+
+def _global_sliding_delta_lowering() -> DeltaLowering:
+    return DeltaLowering(
+        region=DeltaRegion(
+            kind="insertion",
+            source_anchor="mul",
+            target_anchor="mul",
+            source_consumer="softmax",
+            target_consumer="softmax",
+            target_output="masked_fill",
+            target_consumer_role="arg:0",
+            target_consumer_op="aten::softmax",
+            target_nodes=("le", "sub", "lt", "logical_and", "lt", "logical_or", "bitwise_not", "masked_fill"),
+        ),
+        subgraph=SimpleNamespace(placeholders=("mul",), output="masked_fill"),
+        loop_body=_global_sliding_loop_body(),
+        status="available",
+    )
+
+
 def _causal_scaled_load_delta_lowering() -> DeltaLowering:
     return DeltaLowering(
         region=DeltaRegion(
@@ -1575,6 +1696,31 @@ def _causal_loop_body() -> InductorLoopBody:
     key = InductorExpr("index", ("p2",))
     query = InductorExpr("index", ("p1",))
     valid = InductorExpr("le", (key, query))
+    masked = InductorExpr(
+        "where",
+        (
+            InductorExpr("logical_not", (valid,)),
+            InductorExpr("constant", (float("-inf"),)),
+            InductorExpr("load", ("arg0_1", InductorExpr("index", ("256*p0 + 16*p1 + p2",)))),
+        ),
+    )
+    return InductorLoopBody(
+        var_ranges={"p0": "2", "p1": "16", "p2": "16"},
+        index_defs={"index0": "p2", "index1": "p1", "index2": "256*p0 + 16*p1 + p2"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("256*p0 + 16*p1 + p2",)),
+        store_value=masked,
+    )
+
+
+
+def _global_sliding_loop_body() -> InductorLoopBody:
+    key = InductorExpr("index", ("p2",))
+    query = InductorExpr("index", ("p1",))
+    causal = InductorExpr("le", (key, query))
+    within_window = InductorExpr("lt", (InductorExpr("sub", (query, key)), InductorExpr("constant", (8,))))
+    global_prefix = InductorExpr("lt", (key, InductorExpr("constant", (4,))))
+    valid = InductorExpr("logical_or", (InductorExpr("logical_and", (causal, within_window)), global_prefix))
     masked = InductorExpr(
         "where",
         (
