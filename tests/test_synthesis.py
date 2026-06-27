@@ -496,6 +496,97 @@ def run_kernmorph_source(q, k, params):
     )
 
 
+def test_loop_domain_uses_where_predicate_for_transformed_load(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(q, k, start_m, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    row_offsets = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_offsets = tl.arange(0, BLOCK_N)
+    acc = tl.zeros([8, 16], dtype=tl.float32)
+    for block_start in tl.range(0, 64, BLOCK_N):
+        qk = tl.dot(q, k)
+        m_ij = tl.max(qk, 1)
+    return m_ij
+
+
+def run_kernmorph_source(q, k, params):
+    return q
+""",
+        encoding="utf-8",
+    )
+    source_program = parse_source_program(source_path)
+    qk_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "qk"
+    )
+    acc_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "acc"
+    )
+    row_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "row_offsets"
+    )
+    col_offsets_id = next(
+        node_id
+        for node_id, info in source_program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "assignment" and info.name == "col_offsets"
+    )
+    capture = ValueCapture(
+        snapshots=[
+            _snapshot("row_offsets", row_offsets_id, "_kernel", (8,)),
+            _snapshot("col_offsets", col_offsets_id, "_kernel", (8,)),
+            _snapshot("acc", acc_id, "_kernel", (8, 16)),
+            _snapshot(
+                "qk",
+                qk_id,
+                "_kernel",
+                (8, 8),
+                loop_vars={"block_start": 0, "BLOCK_M": 8, "BLOCK_N": 8},
+            ),
+        ]
+    )
+    inputs = SynthesisInputs(
+        task_dir=tmp_path,
+        source_program=source_program,
+        example_inputs=(),
+        source_runtime=SourceRuntimeCaptureResult(capture=capture, source_program=source_program),
+        correspondence=ExecutionCorrespondence(
+            matches=[
+                ExecutionMatch(
+                    fx_node_id="mul",
+                    source_node_id=acc_id,
+                    value_error=0.0,
+                    match_kind="test",
+                    program_id=None,
+                    loop_vars={},
+                    debug={"source_name": "acc"},
+                )
+            ]
+        ),
+        delta_lowerings=(_causal_scaled_load_delta_lowering(),),
+    )
+
+    rendered_candidates = [
+        render_candidate_source(source_program, patch, function_name="generated_kernel")
+        for patch in enumerate_synthesis_patches(inputs, function_name="generated_kernel")
+    ]
+
+    assert any(
+        "for block_start in tl.range(0, tl.minimum(64, start_m * BLOCK_M + BLOCK_M), BLOCK_N):" in rendered
+        for rendered in rendered_candidates
+    )
+
+
 def test_elementwise_delta_can_bind_higher_rank_source_slot_without_semantic_indexes(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
@@ -1280,6 +1371,25 @@ def _causal_delta_lowering() -> DeltaLowering:
     )
 
 
+def _causal_scaled_load_delta_lowering() -> DeltaLowering:
+    return DeltaLowering(
+        region=DeltaRegion(
+            kind="insertion",
+            source_anchor="mul",
+            target_anchor="mul",
+            source_consumer="softmax",
+            target_consumer="softmax",
+            target_output="masked_fill",
+            target_consumer_role="arg:0",
+            target_consumer_op="aten::softmax",
+            target_nodes=("le", "bitwise_not", "masked_fill"),
+        ),
+        subgraph=SimpleNamespace(placeholders=("mul",), output="masked_fill"),
+        loop_body=_causal_scaled_load_loop_body(),
+        status="available",
+    )
+
+
 def _add_one_delta_lowering(
     source_anchor: str = "anchor",
     source_consumer: str = "consumer",
@@ -1471,6 +1581,29 @@ def _causal_loop_body() -> InductorLoopBody:
             InductorExpr("logical_not", (valid,)),
             InductorExpr("constant", (float("-inf"),)),
             InductorExpr("load", ("arg0_1", InductorExpr("index", ("256*p0 + 16*p1 + p2",)))),
+        ),
+    )
+    return InductorLoopBody(
+        var_ranges={"p0": "2", "p1": "16", "p2": "16"},
+        index_defs={"index0": "p2", "index1": "p1", "index2": "256*p0 + 16*p1 + p2"},
+        store_buffer="buf0",
+        store_index=InductorExpr("index", ("256*p0 + 16*p1 + p2",)),
+        store_value=masked,
+    )
+
+
+def _causal_scaled_load_loop_body() -> InductorLoopBody:
+    key = InductorExpr("index", ("p2",))
+    query = InductorExpr("index", ("p1",))
+    valid = InductorExpr("le", (key, query))
+    load = InductorExpr("load", ("arg0_1", InductorExpr("index", ("256*p0 + 16*p1 + p2",))))
+    accepted = InductorExpr("add", (load, InductorExpr("constant", (1.0,))))
+    masked = InductorExpr(
+        "where",
+        (
+            InductorExpr("logical_not", (valid,)),
+            InductorExpr("constant", (float("-inf"),)),
+            accepted,
         ),
     )
     return InductorLoopBody(

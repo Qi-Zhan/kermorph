@@ -60,25 +60,21 @@ def infer_loop_domain_refinements(
     loops = _enclosing_range_loops(function.node.body, scope_node_id, ())
     if not loops:
         return ()
-    comparisons = tuple(_predicate_comparisons(pass_predicate))
-    if not comparisons:
+    clauses = tuple(_predicate_comparison_clauses(pass_predicate))
+    if not clauses:
         return ()
     scope_names = _scope_names_until(function.node, scope_node_id) | set(extra_scope_names)
     refinements_by_loop: dict[SourceNodeId, LoopDomainRefinement] = {}
 
     for env in _candidate_environments(source_program, source_info.function_name, function.node.body, scope_node_id):
         for loop in reversed(loops):
-            for comparison in comparisons:
-                try:
-                    refinement = _refinement_for_comparison(loop, env, comparison)
-                except UnsupportedTileDomainRefinementError:
-                    continue
-                if refinement is None or not _refinement_is_in_scope(refinement, scope_names):
-                    continue
-                existing = refinements_by_loop.get(refinement.loop_node_id)
-                refinements_by_loop[refinement.loop_node_id] = (
-                    refinement if existing is None else _merge_refinements(existing, refinement)
-                )
+            refinement = _refinement_for_predicate_clauses(loop, env, clauses)
+            if refinement is None or not _refinement_is_in_scope(refinement, scope_names):
+                continue
+            existing = refinements_by_loop.get(refinement.loop_node_id)
+            refinements_by_loop[refinement.loop_node_id] = (
+                refinement if existing is None else _merge_refinements(existing, refinement)
+            )
 
     return tuple(refinements_by_loop.values())
 
@@ -97,6 +93,21 @@ def _refinement_for_comparison(
     env: dict[str, py_ast.expr],
     comparison: _Comparison,
 ) -> LoopDomainRefinement | None:
+    for variant in _comparison_refinement_variants(comparison):
+        try:
+            refinement = _refinement_for_atomic_comparison(loop, env, variant)
+        except UnsupportedTileDomainRefinementError:
+            continue
+        if refinement is not None:
+            return refinement
+    return None
+
+
+def _refinement_for_atomic_comparison(
+    loop: _RangeLoop,
+    env: dict[str, py_ast.expr],
+    comparison: _Comparison,
+) -> LoopDomainRefinement | None:
     loop_env = {name: value for name, value in env.items() if name != loop.target_name}
     floor_div_equality = _floor_div_equality_refinement(loop, loop_env, comparison)
     if floor_div_equality is not None:
@@ -105,6 +116,39 @@ def _refinement_for_comparison(
     if upper is not None:
         return upper
     return _lower_bound_refinement(loop, loop_env, comparison)
+
+
+def _refinement_for_predicate_clauses(
+    loop: _RangeLoop,
+    env: dict[str, py_ast.expr],
+    clauses: tuple[tuple[_Comparison, ...], ...],
+) -> LoopDomainRefinement | None:
+    clause_refinements: list[LoopDomainRefinement] = []
+    for clause in clauses:
+        refinement = _refinement_for_predicate_clause(loop, env, clause)
+        if refinement is None:
+            return None
+        clause_refinements.append(refinement)
+    if len(clause_refinements) == 1:
+        return clause_refinements[0]
+    return _union_refinements(loop, clause_refinements)
+
+
+def _refinement_for_predicate_clause(
+    loop: _RangeLoop,
+    env: dict[str, py_ast.expr],
+    comparisons: tuple[_Comparison, ...],
+) -> LoopDomainRefinement | None:
+    merged: LoopDomainRefinement | None = None
+    for comparison in comparisons:
+        try:
+            refinement = _refinement_for_comparison(loop, env, comparison)
+        except UnsupportedTileDomainRefinementError:
+            continue
+        if refinement is None:
+            continue
+        merged = refinement if merged is None else _merge_refinements(merged, refinement)
+    return merged
 
 
 def _upper_bound_refinement(
@@ -264,6 +308,40 @@ def _merge_refinements(
     )
 
 
+def _union_refinements(
+    loop: _RangeLoop,
+    refinements: list[LoopDomainRefinement],
+) -> LoopDomainRefinement | None:
+    if not refinements:
+        return None
+    first = refinements[0]
+    if first.loop_node_id != loop.node_id:
+        raise ValueError("cannot union loop refinements for different loops")
+    if first.new_lo is None and first.new_hi is None:
+        return None
+    new_lo = copy.deepcopy(first.new_lo)
+    new_hi = copy.deepcopy(first.new_hi)
+    for refinement in refinements[1:]:
+        if refinement.loop_node_id != loop.node_id:
+            raise ValueError("cannot union loop refinements for different loops")
+        if refinement.new_lo is None and refinement.new_hi is None:
+            return None
+        new_lo = _union_lo(new_lo, refinement.new_lo)
+        new_hi = _union_hi(new_hi, refinement.new_hi)
+    metadata = {
+        "kind": "tile_domain_union",
+        "loop": loop.target_name,
+        "components": [dict(refinement.metadata) for refinement in refinements],
+    }
+    return LoopDomainRefinement(
+        loop_node_id=loop.node_id,
+        new_lo=new_lo,
+        new_hi=new_hi,
+        new_step=refinements[-1].new_step,
+        metadata=metadata,
+    )
+
+
 def _merge_lo(lhs: py_ast.expr | None, rhs: py_ast.expr | None) -> py_ast.expr | None:
     if lhs is None:
         return copy.deepcopy(rhs)
@@ -278,6 +356,18 @@ def _merge_hi(lhs: py_ast.expr | None, rhs: py_ast.expr | None) -> py_ast.expr |
     if rhs is None:
         return copy.deepcopy(lhs)
     return _minimum_expr(lhs, rhs)
+
+
+def _union_lo(lhs: py_ast.expr | None, rhs: py_ast.expr | None) -> py_ast.expr | None:
+    if lhs is None or rhs is None:
+        return None
+    return _minimum_expr(lhs, rhs)
+
+
+def _union_hi(lhs: py_ast.expr | None, rhs: py_ast.expr | None) -> py_ast.expr | None:
+    if lhs is None or rhs is None:
+        return None
+    return _maximum_expr(lhs, rhs)
 
 
 def _refinement_metadata(kind: str, loop: _RangeLoop, comparison: _Comparison) -> dict[str, str]:
@@ -326,6 +416,60 @@ def _floor_div_parts(expr: py_ast.expr) -> tuple[py_ast.expr, py_ast.expr] | Non
     return None
 
 
+def _predicate_comparison_clauses(expr: py_ast.expr) -> Iterable[tuple[_Comparison, ...]]:
+    clauses = _predicate_comparison_clause_set(expr)
+    if clauses is not None:
+        yield from clauses
+
+
+def _predicate_comparison_clause_set(expr: py_ast.expr) -> tuple[tuple[_Comparison, ...], ...] | None:
+    if isinstance(expr, py_ast.BoolOp):
+        if isinstance(expr.op, py_ast.And):
+            clauses: tuple[tuple[_Comparison, ...], ...] = ((),)
+            for value in expr.values:
+                value_clauses = _predicate_comparison_clause_set(value)
+                if value_clauses is None:
+                    continue
+                clauses = _and_clause_sets(clauses, value_clauses)
+            return clauses if clauses != ((),) else None
+        if isinstance(expr.op, py_ast.Or):
+            clauses: list[tuple[_Comparison, ...]] = []
+            for value in expr.values:
+                value_clauses = _predicate_comparison_clause_set(value)
+                if value_clauses is None:
+                    return None
+                clauses.extend(value_clauses)
+            return tuple(clauses) if clauses else None
+    if isinstance(expr, py_ast.BinOp):
+        if isinstance(expr.op, py_ast.BitAnd):
+            lhs = _predicate_comparison_clause_set(expr.left)
+            rhs = _predicate_comparison_clause_set(expr.right)
+            if lhs is None:
+                return rhs
+            if rhs is None:
+                return lhs
+            return _and_clause_sets(lhs, rhs)
+        if isinstance(expr.op, py_ast.BitOr):
+            lhs = _predicate_comparison_clause_set(expr.left)
+            rhs = _predicate_comparison_clause_set(expr.right)
+            if lhs is None or rhs is None:
+                return None
+            return (*lhs, *rhs)
+    comparisons = tuple(_predicate_comparisons(expr))
+    if comparisons:
+        return (comparisons,)
+    return None
+
+
+def _and_clause_sets(
+    lhs: tuple[tuple[_Comparison, ...], ...],
+    rhs: tuple[tuple[_Comparison, ...], ...],
+) -> tuple[tuple[_Comparison, ...], ...]:
+    if not lhs or not rhs:
+        return ()
+    return tuple(left + right for left in lhs for right in rhs)
+
+
 def _predicate_comparisons(expr: py_ast.expr) -> Iterable[_Comparison]:
     if isinstance(expr, py_ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
         yield _Comparison(expr.left, expr.ops[0], expr.comparators[0])
@@ -337,6 +481,60 @@ def _predicate_comparisons(expr: py_ast.expr) -> Iterable[_Comparison]:
     if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.BitAnd):
         yield from _predicate_comparisons(expr.left)
         yield from _predicate_comparisons(expr.right)
+
+
+def _comparison_refinement_variants(comparison: _Comparison) -> Iterable[_Comparison]:
+    yield comparison
+    shifted = _shift_sub_comparison(comparison)
+    if shifted is not None:
+        yield shifted
+
+
+def _shift_sub_comparison(comparison: _Comparison) -> _Comparison | None:
+    if isinstance(comparison.left, py_ast.BinOp) and isinstance(comparison.left.op, py_ast.Sub):
+        subtrahend_op = _invert_subtrahend_compare_op(comparison.op)
+        if subtrahend_op is not None:
+            return _Comparison(
+                comparison.left.right,
+                subtrahend_op,
+                py_ast.BinOp(
+                    left=copy.deepcopy(comparison.left.left),
+                    op=py_ast.Sub(),
+                    right=copy.deepcopy(comparison.right),
+                ),
+            )
+        return _Comparison(
+            comparison.left.left,
+            copy.deepcopy(comparison.op),
+            py_ast.BinOp(
+                left=copy.deepcopy(comparison.right),
+                op=py_ast.Add(),
+                right=copy.deepcopy(comparison.left.right),
+            ),
+        )
+    if isinstance(comparison.right, py_ast.BinOp) and isinstance(comparison.right.op, py_ast.Sub):
+        return _Comparison(
+            py_ast.BinOp(
+                left=copy.deepcopy(comparison.left),
+                op=py_ast.Add(),
+                right=copy.deepcopy(comparison.right.right),
+            ),
+            copy.deepcopy(comparison.op),
+            comparison.right.left,
+        )
+    return None
+
+
+def _invert_subtrahend_compare_op(op: py_ast.cmpop) -> py_ast.cmpop | None:
+    if isinstance(op, py_ast.Lt):
+        return py_ast.Gt()
+    if isinstance(op, py_ast.LtE):
+        return py_ast.GtE()
+    if isinstance(op, py_ast.Gt):
+        return py_ast.Lt()
+    if isinstance(op, py_ast.GtE):
+        return py_ast.LtE()
+    return None
 
 
 def _expr_interval(
@@ -416,15 +614,35 @@ def _loop_offset(expr: py_ast.expr, loop_target: str) -> py_ast.expr | None:
     if isinstance(expr, py_ast.Name) and expr.id == loop_target:
         return py_ast.Constant(value=0)
     if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.Add):
-        if _is_name(expr.left, loop_target) and not _loaded_names(expr.right) & {loop_target}:
-            return copy.deepcopy(expr.right)
-        if _is_name(expr.right, loop_target) and not _loaded_names(expr.left) & {loop_target}:
-            return copy.deepcopy(expr.left)
+        left_offset = _loop_offset(expr.left, loop_target)
+        if left_offset is not None and loop_target not in _loaded_names(expr.right):
+            return _add_expr(left_offset, expr.right)
+        right_offset = _loop_offset(expr.right, loop_target)
+        if right_offset is not None and loop_target not in _loaded_names(expr.left):
+            return _add_expr(expr.left, right_offset)
+    if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.Sub):
+        left_offset = _loop_offset(expr.left, loop_target)
+        if left_offset is not None and loop_target not in _loaded_names(expr.right):
+            return _sub_expr(left_offset, expr.right)
     return None
 
 
 def _floor_div_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
     return py_ast.BinOp(left=copy.deepcopy(lhs), op=py_ast.FloorDiv(), right=copy.deepcopy(rhs))
+
+
+def _add_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
+    if _is_zero(lhs):
+        return copy.deepcopy(rhs)
+    if _is_zero(rhs):
+        return copy.deepcopy(lhs)
+    return py_ast.BinOp(left=copy.deepcopy(lhs), op=py_ast.Add(), right=copy.deepcopy(rhs))
+
+
+def _sub_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
+    if _is_zero(rhs):
+        return copy.deepcopy(lhs)
+    return py_ast.BinOp(left=copy.deepcopy(lhs), op=py_ast.Sub(), right=copy.deepcopy(rhs))
 
 
 def _align_lower_bound_to_loop_step(candidate: py_ast.expr, loop: _RangeLoop) -> py_ast.expr:

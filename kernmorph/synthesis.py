@@ -1190,9 +1190,9 @@ def _delta_domain_pass_predicates(value: DeltaExpr | object) -> Iterable[DeltaEx
         return
     if value.op == "where" and len(value.args) == 3:
         predicate, true_value, false_value = value.args
-        if _is_delta_load(true_value) and _is_domain_reject_value(false_value):
+        if _contains_delta_load(true_value) and _is_domain_reject_value(false_value):
             yield predicate
-        if _is_delta_load(false_value) and _is_domain_reject_value(true_value):
+        if _contains_delta_load(false_value) and _is_domain_reject_value(true_value):
             yield _negate_delta_predicate(predicate)
     for arg in value.args:
         yield from _delta_domain_pass_predicates(arg)
@@ -1202,6 +1202,14 @@ def _is_domain_reject_value(value: DeltaExpr | object) -> bool:
     if isinstance(value, DeltaExpr):
         return False
     return isinstance(value, float) and math.isinf(value)
+
+
+def _contains_delta_load(value: DeltaExpr | object) -> bool:
+    if not isinstance(value, DeltaExpr):
+        return False
+    if _is_delta_load(value):
+        return True
+    return any(_contains_delta_load(arg) for arg in value.args)
 
 
 def _negate_delta_predicate(value: DeltaExpr | object) -> DeltaExpr | object:

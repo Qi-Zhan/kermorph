@@ -42,6 +42,63 @@ def test_tile_domain_merges_lower_and_upper_bounds_for_same_loop(tmp_path):
     )
 
 
+def test_tile_domain_infers_lower_bound_from_shifted_difference(tmp_path):
+    source_program, qk_id = _make_tiled_source(tmp_path)
+
+    refinements = infer_loop_domain_refinements(
+        source_program,
+        qk_id,
+        ast.parse(
+            "row_offsets[:, None] - (block_start + col_offsets[None, :]) < WINDOW",
+            mode="eval",
+        ).body,
+    )
+
+    assert len(refinements) == 1
+    assert ast.unparse(ast.fix_missing_locations(refinements[0].new_lo)) == (
+        "tl.maximum(0, start_m * BLOCK_M + 0 - WINDOW - BLOCK_N + 2)"
+    )
+    assert refinements[0].new_hi is None
+
+
+def test_tile_domain_unions_or_branch_bounds(tmp_path):
+    source_program, qk_id = _make_tiled_source(tmp_path)
+
+    refinements = infer_loop_domain_refinements(
+        source_program,
+        qk_id,
+        ast.parse(
+            "((block_start + col_offsets[None, :] <= row_offsets[:, None]) "
+            "& (row_offsets[:, None] - (block_start + col_offsets[None, :]) < WINDOW)) "
+            "| (block_start + col_offsets[None, :] < GLOBAL)",
+            mode="eval",
+        ).body,
+        extra_scope_names={"GLOBAL"},
+    )
+
+    assert len(refinements) == 1
+    assert refinements[0].new_lo is None
+    assert ast.unparse(ast.fix_missing_locations(refinements[0].new_hi)) == (
+        "tl.maximum(tl.minimum(64, start_m * BLOCK_M + BLOCK_M), "
+        "tl.minimum(64, GLOBAL + 1 - 1))"
+    )
+
+
+def test_tile_domain_does_not_shrink_or_with_unknown_branch(tmp_path):
+    source_program, qk_id = _make_tiled_source(tmp_path)
+
+    refinements = infer_loop_domain_refinements(
+        source_program,
+        qk_id,
+        ast.parse(
+            "(block_start + col_offsets[None, :] <= row_offsets[:, None]) | UNKNOWN_MASK",
+            mode="eval",
+        ).body,
+    )
+
+    assert refinements == ()
+
+
 def test_tile_domain_infers_floor_div_equality_bounds(tmp_path):
     source_program, qk_id = _make_tiled_source(tmp_path)
 

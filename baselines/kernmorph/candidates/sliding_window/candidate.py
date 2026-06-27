@@ -41,7 +41,7 @@ def is_hopper():
 
 @triton.jit
 def _attn_fwd_inner(acc, l_i, m_i, q, desc_k, desc_v, offset_y, __km_scalar_params_mask_window_size, __km_scalar_seq_len, dtype: tl.constexpr, start_m, qk_scale, BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr, N_CTX: tl.constexpr, warp_specialize: tl.constexpr, IS_HOPPER: tl.constexpr):
-    lo, hi = (0, N_CTX)
+    lo, hi = (tl.maximum(0, start_m * BLOCK_M + 0 - __km_scalar_params_mask_window_size - BLOCK_N + 2), N_CTX)
     offsetk_y = offset_y + lo
     if dtype == tl.float8e5:
         offsetv_y = offset_y * HEAD_DIM + lo
