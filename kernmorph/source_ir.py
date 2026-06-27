@@ -922,7 +922,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             return None
         visited_body = self._visit_stmt_list(copy.deepcopy(stmt.body))
         visited_orelse = self._visit_stmt_list(copy.deepcopy(stmt.orelse))
-        ordered_intervals = self._ordered_loop_split_intervals(refinement)
+        ordered_intervals = self._canonical_loop_split_intervals(refinement, args[0], args[1], step)
         if ordered_intervals is None:
             return None
         current_end: py_ast.expr | None = None
@@ -954,6 +954,36 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if len(original_lower_intervals) != 1:
             return None
         return (*original_lower_intervals, *shifted_intervals)
+
+    def _canonical_loop_split_intervals(
+        self,
+        refinement: LoopDomainRefinement,
+        original_lo: py_ast.expr,
+        original_hi: py_ast.expr,
+        step: py_ast.expr,
+    ) -> tuple[LoopDomainInterval, ...] | None:
+        original_lower_intervals = tuple(interval for interval in refinement.intervals if interval.lo is None)
+        shifted_intervals = tuple(interval for interval in refinement.intervals if interval.lo is not None)
+        resolved_original = tuple(
+            _resolve_loop_interval(interval, original_lo, original_hi) for interval in original_lower_intervals
+        )
+        resolved_shifted = tuple(
+            _resolve_loop_interval(interval, original_lo, original_hi) for interval in shifted_intervals
+        )
+        canonical_original = _dedupe_loop_intervals(_drop_structurally_empty_intervals(resolved_original))
+        if len(canonical_original) != 1:
+            return None
+        canonical_shifted = _dedupe_loop_intervals(_drop_structurally_empty_intervals(resolved_shifted))
+        canonical = _dedupe_loop_intervals((*canonical_original, *canonical_shifted))
+        if _is_one(step):
+            canonical = _merge_structurally_adjacent_intervals(canonical)
+        return tuple(
+            LoopDomainInterval(
+                lo=None if _expr_structurally_equal(interval.lo, original_lo) else interval.lo,
+                hi=None if _expr_structurally_equal(interval.hi, original_hi) else interval.hi,
+            )
+            for interval in canonical
+        )
 
     def _loop_split_reset_statements(
         self,
@@ -1653,6 +1683,59 @@ def _align_expr_to_step(expr: py_ast.expr, step: py_ast.expr) -> py_ast.expr:
 
 def _is_one(expr: py_ast.expr) -> bool:
     return isinstance(expr, py_ast.Constant) and expr.value == 1
+
+
+def _resolve_loop_interval(
+    interval: LoopDomainInterval,
+    original_lo: py_ast.expr,
+    original_hi: py_ast.expr,
+) -> LoopDomainInterval:
+    return LoopDomainInterval(
+        lo=copy.deepcopy(original_lo) if interval.lo is None else copy.deepcopy(interval.lo),
+        hi=copy.deepcopy(original_hi) if interval.hi is None else copy.deepcopy(interval.hi),
+    )
+
+
+def _drop_structurally_empty_intervals(intervals: tuple[LoopDomainInterval, ...]) -> tuple[LoopDomainInterval, ...]:
+    return tuple(
+        interval
+        for interval in intervals
+        if interval.lo is None or interval.hi is None or not _expr_structurally_equal(interval.lo, interval.hi)
+    )
+
+
+def _dedupe_loop_intervals(intervals: tuple[LoopDomainInterval, ...]) -> tuple[LoopDomainInterval, ...]:
+    deduped: list[LoopDomainInterval] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    for interval in intervals:
+        key = (
+            _expr_structure_key(interval.lo) if interval.lo is not None else None,
+            _expr_structure_key(interval.hi) if interval.hi is not None else None,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(interval)
+    return tuple(deduped)
+
+
+def _merge_structurally_adjacent_intervals(intervals: tuple[LoopDomainInterval, ...]) -> tuple[LoopDomainInterval, ...]:
+    merged: list[LoopDomainInterval] = []
+    for interval in intervals:
+        if merged and merged[-1].hi is not None and interval.lo is not None:
+            if _expr_structurally_equal(merged[-1].hi, interval.lo):
+                merged[-1] = LoopDomainInterval(lo=merged[-1].lo, hi=interval.hi)
+                continue
+        merged.append(interval)
+    return tuple(merged)
+
+
+def _expr_structurally_equal(lhs: py_ast.expr, rhs: py_ast.expr) -> bool:
+    return _expr_structure_key(lhs) == _expr_structure_key(rhs)
+
+
+def _expr_structure_key(expr: py_ast.expr) -> str:
+    return py_ast.dump(expr, annotate_fields=True, include_attributes=False)
 
 
 def _replace_loaded_name(expr: py_ast.expr, name: str, replacement: py_ast.expr) -> py_ast.expr:

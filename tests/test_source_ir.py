@@ -351,6 +351,124 @@ def run_kernmorph_source(x, params):
     ) in rendered
 
 
+def test_render_candidate_source_deduplicates_split_loop_intervals(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(N_CTX: tl.constexpr):
+    lo, hi = (0, N_CTX)
+    offset_y = lo
+    for start_n in tl.range(lo, hi, 16):
+        value = start_n + offset_y
+    return
+
+
+def run_kernmorph_source(x, params):
+    _kernel[(1,)](x.numel())
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    loop_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "loop" and info.name == "start_n"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            loop_refinements=(
+                LoopDomainRefinement(
+                    loop_node_id=loop_id,
+                    intervals=(
+                        LoopDomainInterval(hi=ast.parse("PREFIX", mode="eval").body),
+                        LoopDomainInterval(hi=ast.parse("PREFIX", mode="eval").body),
+                        LoopDomainInterval(
+                            lo=ast.parse("WINDOW_LO", mode="eval").body,
+                            hi=ast.parse("WINDOW_LO", mode="eval").body,
+                        ),
+                        LoopDomainInterval(
+                            lo=ast.parse("WINDOW_LO", mode="eval").body,
+                            hi=ast.parse("WINDOW_HI", mode="eval").body,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert rendered.count("for start_n in tl.range") == 2
+    assert rendered.count("for start_n in tl.range(lo, PREFIX, 16):") == 1
+    assert "tl.range(lo, WINDOW_LO, 16)" not in rendered
+    assert "for start_n in tl.range(lo, WINDOW_HI, 16):" in rendered
+    assert rendered.count("offset_y = lo") == 2
+
+
+def test_render_candidate_source_merges_adjacent_unit_step_intervals(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(N_CTX: tl.constexpr):
+    lo, hi = (0, N_CTX)
+    offset_y = lo
+    for start_n in tl.range(lo, hi):
+        value = start_n + offset_y
+    return
+
+
+def run_kernmorph_source(x, params):
+    _kernel[(1,)](x.numel())
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    loop_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "loop" and info.name == "start_n"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            loop_refinements=(
+                LoopDomainRefinement(
+                    loop_node_id=loop_id,
+                    intervals=(
+                        LoopDomainInterval(hi=ast.parse("MID", mode="eval").body),
+                        LoopDomainInterval(
+                            lo=ast.parse("MID", mode="eval").body,
+                            hi=ast.parse("END", mode="eval").body,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert rendered.count("for start_n in tl.range") == 1
+    assert "for start_n in tl.range(lo, END):" in rendered
+    assert "MID" not in rendered
+    assert rendered.count("offset_y = lo") == 1
+
+
 def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(
