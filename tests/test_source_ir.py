@@ -230,6 +230,60 @@ def run_kernmorph_source(x, params):
     assert "qk = start_n" in rendered
 
 
+def test_render_candidate_source_refines_loop_lower_bound_alias(tmp_path):
+    source_path = tmp_path / "source.py"
+    source_path.write_text(
+        """
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _kernel(N_CTX: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    start_m = tl.program_id(0)
+    lo, hi = (0, N_CTX)
+    offset_y = lo
+    for start_n in tl.range(lo, hi, BLOCK_N, warp_specialize=False):
+        qk = start_n + offset_y
+    return
+
+
+def run_kernmorph_source(x, params):
+    _kernel[(1,)](x.numel(), BLOCK_M=16, BLOCK_N=16)
+    return x
+""",
+        encoding="utf-8",
+    )
+    program = parse_source_program(source_path)
+    loop_id = next(
+        node_id
+        for node_id, info in program.source_map.items()
+        if info.function_name == "_kernel" and info.kind == "loop" and info.name == "start_n"
+    )
+
+    rendered = render_candidate_source(
+        program,
+        SynthesisPatch(
+            splices=(),
+            loop_refinements=(
+                LoopDomainRefinement(
+                    loop_node_id=loop_id,
+                    new_lo=ast.parse("start_m * BLOCK_M", mode="eval").body,
+                    new_hi=ast.parse("tl.minimum(N_CTX, (start_m + 1) * BLOCK_M)", mode="eval").body,
+                ),
+            ),
+        ),
+        function_name="generated_kernel",
+    )
+
+    assert "lo, hi = (start_m * BLOCK_M, N_CTX)" in rendered
+    assert (
+        "for start_n in tl.range(lo, tl.minimum(N_CTX, (start_m + 1) * BLOCK_M), "
+        "BLOCK_N, warp_specialize=False):"
+    ) in rendered
+    assert "offset_y = lo" in rendered
+
+
 def test_render_candidate_source_forwards_extra_kernel_argument_before_constexpr(tmp_path):
     source_path = tmp_path / "source.py"
     source_path.write_text(

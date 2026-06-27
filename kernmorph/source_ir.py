@@ -649,6 +649,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             if refinement.loop_node_id in self.loop_refinements:
                 raise ValueError(f"duplicate loop refinement for {refinement.loop_node_id}")
             self.loop_refinements[refinement.loop_node_id] = refinement
+        self.loop_lower_bound_aliases: set[SourceNodeId] = set()
         self.scope_stack: list[set[str]] = []
         self.function_stack: list[str] = []
         self.triton_function_names: set[str] = set()
@@ -696,6 +697,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         scope_names = self._function_scope_names(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
+        self._apply_loop_lower_bound_alias_refinements(node.body, set(_positional_arg_names(node)) | {"tl"})
         self.scope_stack.append(scope_names)
         self.function_stack.append(node.name)
         try:
@@ -713,6 +715,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         scope_names = self._function_scope_names(node)
         node.args = self.visit(node.args)
         node.returns = self.visit(node.returns) if node.returns is not None else None
+        self._apply_loop_lower_bound_alias_refinements(node.body, set(_positional_arg_names(node)) | {"tl"})
         self.scope_stack.append(scope_names)
         self.function_stack.append(node.name)
         try:
@@ -883,10 +886,11 @@ class _SpliceRenderer(py_ast.NodeTransformer):
 
         if refinement.new_lo is not None:
             new_lo = copy.deepcopy(refinement.new_lo)
-            if len(args) == 1:
-                args = [new_lo, args[0]]
-            else:
-                args[0] = new_lo
+            if refinement.loop_node_id not in self.loop_lower_bound_aliases:
+                if len(args) == 1:
+                    args = [new_lo, args[0]]
+                else:
+                    args[0] = new_lo
 
         if refinement.new_hi is not None:
             new_hi = copy.deepcopy(refinement.new_hi)
@@ -910,6 +914,139 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             keywords=iter_node.keywords,
         )
         return py_ast.copy_location(refined, iter_node)
+
+    def _apply_loop_lower_bound_alias_refinements(
+        self,
+        statements: list[py_ast.stmt],
+        incoming_names: set[str],
+    ) -> set[str]:
+        available_names = set(incoming_names)
+        for index, stmt in enumerate(statements):
+            alias = self._loop_lower_bound_alias(stmt)
+            if alias is not None:
+                name, replacement, loop_node_id = alias
+                original_value = self._latest_assignment_value(statements[:index], name)
+                if original_value is not None:
+                    replacement = _replace_loaded_name(replacement, name, original_value)
+                if _loaded_names(replacement) <= available_names and self._replace_latest_assignment_to_name(
+                    statements[:index],
+                    name,
+                    replacement,
+                ):
+                    self.loop_lower_bound_aliases.add(loop_node_id)
+            for child_body in _child_statement_bodies(stmt):
+                self._apply_loop_lower_bound_alias_refinements(
+                    child_body,
+                    available_names | _statement_child_scope_names(stmt),
+                )
+            available_names.update(_statement_block_assigned_names(stmt))
+        return available_names
+
+    def _loop_lower_bound_alias(
+        self,
+        stmt: py_ast.stmt,
+    ) -> tuple[str, py_ast.expr, SourceNodeId] | None:
+        if not isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+            return None
+        node_id = get_source_node_id(stmt)
+        if node_id is None:
+            return None
+        refinement = self.loop_refinements.get(node_id)
+        if refinement is None or refinement.new_lo is None:
+            return None
+        if not isinstance(stmt.iter, py_ast.Call) or _call_name(stmt.iter.func) not in {"tl.range", "range"}:
+            return None
+        args = list(stmt.iter.args)
+        if len(args) < 2 or not isinstance(args[0], py_ast.Name):
+            return None
+        return args[0].id, refinement.new_lo, node_id
+
+    def _latest_assignment_value(
+        self,
+        statements: list[py_ast.stmt],
+        name: str,
+    ) -> py_ast.expr | None:
+        for stmt in reversed(statements):
+            if isinstance(stmt, py_ast.Assign) and len(stmt.targets) == 1:
+                value = self._target_value(stmt.targets[0], stmt.value, name)
+                if value is not None:
+                    return value
+                if name in _assigned_names(stmt):
+                    return None
+                continue
+            if isinstance(stmt, py_ast.AnnAssign) and stmt.value is not None:
+                if isinstance(stmt.target, py_ast.Name) and stmt.target.id == name:
+                    return copy.deepcopy(stmt.value)
+                if name in _assigned_names(stmt):
+                    return None
+                continue
+            if name in _assigned_names(stmt):
+                return None
+        return None
+
+    def _replace_latest_assignment_to_name(
+        self,
+        statements: list[py_ast.stmt],
+        name: str,
+        replacement: py_ast.expr,
+    ) -> bool:
+        for stmt in reversed(statements):
+            if isinstance(stmt, py_ast.Assign) and len(stmt.targets) == 1:
+                if isinstance(stmt.targets[0], py_ast.Name) and stmt.targets[0].id == name:
+                    stmt.value = copy.deepcopy(replacement)
+                    return True
+                if self._replace_target_value(stmt.targets[0], stmt.value, name, replacement):
+                    return True
+                if name in _assigned_names(stmt):
+                    return False
+                continue
+            if isinstance(stmt, py_ast.AnnAssign) and stmt.value is not None:
+                if isinstance(stmt.target, py_ast.Name) and stmt.target.id == name:
+                    stmt.value = copy.deepcopy(replacement)
+                    return True
+                if name in _assigned_names(stmt):
+                    return False
+                continue
+            if name in _assigned_names(stmt):
+                return False
+        return False
+
+    def _replace_target_value(
+        self,
+        target: py_ast.expr,
+        value: py_ast.expr,
+        name: str,
+        replacement: py_ast.expr,
+    ) -> bool:
+        if isinstance(target, py_ast.Name) and target.id == name:
+            return False
+        if isinstance(target, (py_ast.Tuple, py_ast.List)) and isinstance(value, (py_ast.Tuple, py_ast.List)):
+            if len(target.elts) != len(value.elts):
+                return False
+            for index, (target_item, value_item) in enumerate(zip(target.elts, value.elts)):
+                if isinstance(target_item, py_ast.Name) and target_item.id == name:
+                    value.elts[index] = copy.deepcopy(replacement)
+                    return True
+                if self._replace_target_value(target_item, value_item, name, replacement):
+                    return True
+        return False
+
+    def _target_value(
+        self,
+        target: py_ast.expr,
+        value: py_ast.expr,
+        name: str,
+    ) -> py_ast.expr | None:
+        if isinstance(target, py_ast.Name) and target.id == name:
+            return copy.deepcopy(value)
+        if isinstance(target, (py_ast.Tuple, py_ast.List)) and isinstance(value, (py_ast.Tuple, py_ast.List)):
+            if len(target.elts) != len(value.elts):
+                return None
+            for target_item, value_item in zip(target.elts, value.elts):
+                result = self._target_value(target_item, value_item, name)
+                if result is not None:
+                    return result
+        return None
 
     def _replacement_expr(self, node: py_ast.AST) -> py_ast.expr | None:
         if not isinstance(node, py_ast.expr):
@@ -1228,6 +1365,61 @@ def _assigned_names_in_statements(statements: list[py_ast.stmt]) -> set[str]:
     return result
 
 
+def _statement_child_scope_names(stmt: py_ast.stmt) -> set[str]:
+    if isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+        return _target_names(stmt.target)
+    if isinstance(stmt, (py_ast.With, py_ast.AsyncWith)):
+        names: set[str] = set()
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                names.update(_target_names(item.optional_vars))
+        return names
+    if isinstance(stmt, py_ast.ExceptHandler) and stmt.name:
+        return {stmt.name}
+    return set()
+
+
+def _statement_block_assigned_names(stmt: py_ast.stmt) -> set[str]:
+    if isinstance(stmt, py_ast.Assign):
+        return {name for target in stmt.targets for name in _target_names(target)}
+    if isinstance(stmt, py_ast.AnnAssign):
+        return _target_names(stmt.target)
+    if isinstance(stmt, py_ast.AugAssign):
+        return _target_names(stmt.target)
+    if isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+        return _target_names(stmt.target)
+    if isinstance(stmt, (py_ast.With, py_ast.AsyncWith)):
+        names: set[str] = set()
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                names.update(_target_names(item.optional_vars))
+        return names
+    return set()
+
+
+def _target_names(target: py_ast.AST) -> set[str]:
+    if isinstance(target, py_ast.Name):
+        return {target.id}
+    if isinstance(target, (py_ast.Tuple, py_ast.List)):
+        names: set[str] = set()
+        for item in target.elts:
+            names.update(_target_names(item))
+        return names
+    return set()
+
+
+def _child_statement_bodies(stmt: py_ast.stmt) -> tuple[list[py_ast.stmt], ...]:
+    if isinstance(stmt, (py_ast.For, py_ast.AsyncFor)):
+        return (stmt.body, stmt.orelse)
+    if isinstance(stmt, (py_ast.While, py_ast.If)):
+        return (stmt.body, stmt.orelse)
+    if isinstance(stmt, (py_ast.With, py_ast.AsyncWith)):
+        return (stmt.body,)
+    if isinstance(stmt, py_ast.Try):
+        return (stmt.body, stmt.orelse, stmt.finalbody, *(handler.body for handler in stmt.handlers))
+    return ()
+
+
 def _assigned_names(node: py_ast.AST) -> set[str]:
     names: set[str] = set()
     for child in py_ast.walk(node):
@@ -1250,6 +1442,19 @@ def _loaded_names(node: py_ast.AST) -> set[str]:
         if isinstance(child, py_ast.Name) and isinstance(child.ctx, py_ast.Load)
         and child.id not in _BUILTIN_NAMES
     }
+
+
+def _replace_loaded_name(expr: py_ast.expr, name: str, replacement: py_ast.expr) -> py_ast.expr:
+    class Rewriter(py_ast.NodeTransformer):
+        def visit_Name(self, node: py_ast.Name):
+            if isinstance(node.ctx, py_ast.Load) and node.id == name:
+                return copy.deepcopy(replacement)
+            return node
+
+    rewritten = Rewriter().visit(copy.deepcopy(expr))
+    if not isinstance(rewritten, py_ast.expr):
+        raise ValueError("name replacement did not produce an expression")
+    return rewritten
 
 
 def _top_level_functions(module_ast: py_ast.Module) -> dict[str, py_ast.FunctionDef | py_ast.AsyncFunctionDef]:

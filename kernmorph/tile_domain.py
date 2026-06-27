@@ -46,6 +46,7 @@ def infer_loop_domain_refinements(
     source_program: SourceProgram,
     scope_node_id: SourceNodeId,
     pass_predicate: py_ast.expr,
+    extra_scope_names: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[LoopDomainRefinement, ...]:
     """Infer range-bound refinements from a source-level tile validity predicate."""
 
@@ -62,7 +63,7 @@ def infer_loop_domain_refinements(
     comparisons = tuple(_predicate_comparisons(pass_predicate))
     if not comparisons:
         return ()
-    scope_names = _scope_names_until(function.node, scope_node_id)
+    scope_names = _scope_names_until(function.node, scope_node_id) | set(extra_scope_names)
     refinements_by_loop: dict[SourceNodeId, LoopDomainRefinement] = {}
 
     for env in _candidate_environments(source_program, source_info.function_name, function.node.body, scope_node_id):
@@ -97,6 +98,9 @@ def _refinement_for_comparison(
     comparison: _Comparison,
 ) -> LoopDomainRefinement | None:
     loop_env = {name: value for name, value in env.items() if name != loop.target_name}
+    floor_div_equality = _floor_div_equality_refinement(loop, loop_env, comparison)
+    if floor_div_equality is not None:
+        return floor_div_equality
     upper = _upper_bound_refinement(loop, loop_env, comparison)
     if upper is not None:
         return upper
@@ -150,6 +154,91 @@ def _lower_bound_refinement(
         loop_node_id=loop.node_id,
         new_lo=_maximum_expr(loop.lo, new_lo),
         metadata=_refinement_metadata("tile_domain_lower_bound", loop, comparison),
+    )
+
+
+def _floor_div_equality_refinement(
+    loop: _RangeLoop,
+    env: dict[str, py_ast.expr],
+    comparison: _Comparison,
+) -> LoopDomainRefinement | None:
+    if not isinstance(comparison.op, py_ast.Eq):
+        return None
+    left = _floor_div_parts(comparison.left)
+    right = _floor_div_parts(comparison.right)
+    if left is None or right is None:
+        return None
+    left_numerator, left_divisor = left
+    right_numerator, right_divisor = right
+    if not _expr_structurally_equal(left_divisor, right_divisor):
+        return None
+    if _contains_tile_vector(left_divisor, env, ()) or loop.target_name in _loaded_names(left_divisor):
+        return None
+
+    for constrained, bound in ((left_numerator, right_numerator), (right_numerator, left_numerator)):
+        refinement = _floor_div_equality_refinement_for_orientation(
+            loop,
+            env,
+            constrained,
+            bound,
+            left_divisor,
+            comparison,
+        )
+        if refinement is not None:
+            return refinement
+    return None
+
+
+def _floor_div_equality_refinement_for_orientation(
+    loop: _RangeLoop,
+    env: dict[str, py_ast.expr],
+    constrained: py_ast.expr,
+    bound: py_ast.expr,
+    divisor: py_ast.expr,
+    comparison: _Comparison,
+) -> LoopDomainRefinement | None:
+    constrained_interval = _expr_interval(constrained, env, ())
+    bound_interval = _expr_interval(bound, env, ())
+    constrained_lo_offset = _loop_offset(constrained_interval.lo, loop.target_name)
+    constrained_hi_offset = _loop_offset(constrained_interval.hi, loop.target_name)
+    if constrained_lo_offset is None or constrained_hi_offset is None:
+        return None
+    if loop.target_name in (_loaded_names(bound_interval.lo) | _loaded_names(bound_interval.hi)):
+        return None
+
+    block_lo = _floor_div_expr(bound_interval.lo, divisor)
+    block_lo = py_ast.BinOp(left=block_lo, op=py_ast.Mult(), right=copy.deepcopy(divisor))
+    block_hi = _floor_div_expr(
+        py_ast.BinOp(left=copy.deepcopy(bound_interval.hi), op=py_ast.Sub(), right=py_ast.Constant(value=1)),
+        divisor,
+    )
+    block_hi = py_ast.BinOp(
+        left=py_ast.BinOp(left=block_hi, op=py_ast.Add(), right=py_ast.Constant(value=1)),
+        op=py_ast.Mult(),
+        right=copy.deepcopy(divisor),
+    )
+
+    lower_candidate = py_ast.BinOp(
+        left=copy.deepcopy(block_lo),
+        op=py_ast.Sub(),
+        right=copy.deepcopy(constrained_hi_offset),
+    )
+    lower_candidate = py_ast.BinOp(
+        left=lower_candidate,
+        op=py_ast.Add(),
+        right=py_ast.Constant(value=1),
+    )
+    new_lo = _align_lower_bound_to_loop_step(lower_candidate, loop)
+
+    new_hi = copy.deepcopy(block_hi)
+    if not _is_zero(constrained_lo_offset):
+        new_hi = py_ast.BinOp(left=new_hi, op=py_ast.Sub(), right=copy.deepcopy(constrained_lo_offset))
+
+    return LoopDomainRefinement(
+        loop_node_id=loop.node_id,
+        new_lo=_maximum_expr(loop.lo, new_lo),
+        new_hi=_minimum_expr(loop.hi, new_hi),
+        metadata=_refinement_metadata("tile_domain_floor_div_equality", loop, comparison),
     )
 
 
@@ -228,6 +317,12 @@ def _normalize_lower_bound_comparison(comparison: _Comparison) -> _BoundComparis
         return _BoundComparison(comparison.right, comparison.left)
     if isinstance(comparison.op, py_ast.Lt):
         return _BoundComparison(comparison.right, comparison.left, strict=True)
+    return None
+
+
+def _floor_div_parts(expr: py_ast.expr) -> tuple[py_ast.expr, py_ast.expr] | None:
+    if isinstance(expr, py_ast.BinOp) and isinstance(expr.op, py_ast.FloorDiv):
+        return expr.left, expr.right
     return None
 
 
@@ -326,6 +421,39 @@ def _loop_offset(expr: py_ast.expr, loop_target: str) -> py_ast.expr | None:
         if _is_name(expr.right, loop_target) and not _loaded_names(expr.left) & {loop_target}:
             return copy.deepcopy(expr.left)
     return None
+
+
+def _floor_div_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
+    return py_ast.BinOp(left=copy.deepcopy(lhs), op=py_ast.FloorDiv(), right=copy.deepcopy(rhs))
+
+
+def _align_lower_bound_to_loop_step(candidate: py_ast.expr, loop: _RangeLoop) -> py_ast.expr:
+    if _is_one(loop.step):
+        return copy.deepcopy(candidate)
+    relative_candidate = copy.deepcopy(candidate)
+    if not _is_zero(loop.lo):
+        relative_candidate = py_ast.BinOp(
+            left=relative_candidate,
+            op=py_ast.Sub(),
+            right=copy.deepcopy(loop.lo),
+        )
+    numerator = py_ast.BinOp(
+        left=relative_candidate,
+        op=py_ast.Add(),
+        right=py_ast.BinOp(
+            left=copy.deepcopy(loop.step),
+            op=py_ast.Sub(),
+            right=py_ast.Constant(value=1),
+        ),
+    )
+    rounded = py_ast.BinOp(
+        left=_floor_div_expr(numerator, loop.step),
+        op=py_ast.Mult(),
+        right=copy.deepcopy(loop.step),
+    )
+    if _is_zero(loop.lo):
+        return rounded
+    return py_ast.BinOp(left=copy.deepcopy(loop.lo), op=py_ast.Add(), right=rounded)
 
 
 def _minimum_expr(lhs: py_ast.expr, rhs: py_ast.expr) -> py_ast.expr:
@@ -673,6 +801,14 @@ def _is_name(expr: py_ast.expr, name: str) -> bool:
 
 def _is_zero(expr: py_ast.expr) -> bool:
     return isinstance(expr, py_ast.Constant) and expr.value == 0
+
+
+def _is_one(expr: py_ast.expr) -> bool:
+    return isinstance(expr, py_ast.Constant) and expr.value == 1
+
+
+def _expr_structurally_equal(lhs: py_ast.expr, rhs: py_ast.expr) -> bool:
+    return py_ast.dump(lhs, include_attributes=False) == py_ast.dump(rhs, include_attributes=False)
 
 
 def _call_name(node: py_ast.AST) -> str | None:

@@ -1146,6 +1146,7 @@ def _loop_refinements_for_selection(
         if not pass_predicates:
             continue
         for splice in selected.option.splices:
+            extra_scope_names = {argument.arg_name for argument in splice.cut.slot.kernel_arguments}
             for predicate in pass_predicates:
                 try:
                     source_predicate = _delta_expr_to_ast(predicate, splice.bindings)
@@ -1157,6 +1158,7 @@ def _loop_refinements_for_selection(
                             inputs.source_program,
                             scope_node_id,
                             source_predicate,
+                            extra_scope_names=extra_scope_names,
                         )
                     except UnsupportedTileDomainRefinementError:
                         continue
