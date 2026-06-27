@@ -291,18 +291,6 @@ def test_runner_runs_flex_attention_candidate(monkeypatch, tmp_path):
     assert records[0]["candidate_path"].endswith("flex_attention/candidates/causal/candidate.py")
 
 
-def test_runner_qimeng_attention_uses_candidate_root(monkeypatch, tmp_path):
-    args = _args(tmp_path, baselines=["qimeng_attention"])
-    _patch_common_runner_deps(monkeypatch)
-
-    records = runner.run_one(args, "relu_attention")
-    record = records[0]
-
-    assert record["status"] == "missing"
-    assert record["candidate_path"].endswith("qimeng_attention/candidates/gpt5/relu_attention")
-    assert record["reason"] == "missing Qimeng-Attention candidates"
-
-
 def test_markdown_table_includes_baseline_names_and_selection():
     table = runner._markdown_table(
         [
@@ -724,12 +712,8 @@ def _args(tmp_path: Path, baselines, **overrides):
         "torch_compile_mode": "default",
         "kernmorph_root": tmp_path / "kernmorph" / "candidates",
         "flex_attention_root": tmp_path / "flex_attention" / "candidates",
-        "qimeng_attention_root": tmp_path / "qimeng_attention" / "candidates",
-        "qimeng_attention_provider": "gpt5",
         "vanilla_llm_root": tmp_path / "vanilla_llm" / "candidates",
         "vanilla_llm_provider": "gpt5",
-        "react_llm_root": tmp_path / "react_llm" / "candidates",
-        "react_llm_provider": "gpt5",
         "best_of_k": 10,
     }
     values.update(overrides)

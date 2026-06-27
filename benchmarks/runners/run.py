@@ -19,7 +19,6 @@ from benchmarks.lib.baselines import (  # noqa: E402
     candidate_callable_path,
     candidate_display_path,
     flex_attention_support,
-    qimeng_attention_support,
     resolve_baselines,
     sampled_candidate_paths,
     task_candidate_path,
@@ -40,7 +39,7 @@ from benchmarks.runners.sweep import format_float, iter_sweep_points, resolve_se
 
 
 PASS_THROUGH_STATUSES = {"ok", "missing", "unsupported", "skipped"}
-DEFAULT_BASELINES = ["pytorch_eager", "torch_compile", "flex_attention", "qimeng_attention", "vanilla_llm", "kernmorph"]
+DEFAULT_BASELINES = ["pytorch_eager", "torch_compile", "flex_attention", "vanilla_llm", "kernmorph"]
 OOM_REASON_PATTERNS = (
     "out of memory",
     "tried to allocate",
@@ -401,29 +400,6 @@ def _run_sampled_llm_baseline(
     }
 
 
-def _run_qimeng_attention(torch, args, task, device, reference, inputs, metrics, baseline):
-    supported, reason = qimeng_attention_support(task)
-    if not supported:
-        return {**_base_record(args, baseline, task, device), "status": "unsupported", "reason": reason}
-    paths = sampled_candidate_paths(args.qimeng_attention_root, args.qimeng_attention_provider, task, args.best_of_k)
-    missing_dir = Path(args.qimeng_attention_root) / args.qimeng_attention_provider / task
-    return _run_sampled_llm_baseline(
-        torch,
-        args,
-        task,
-        device,
-        reference,
-        inputs,
-        metrics,
-        baseline,
-        paths,
-        args.qimeng_attention_provider,
-        missing_dir,
-        "missing Qimeng-Attention candidates",
-        "no Qimeng-Attention candidate passed correctness",
-    )
-
-
 def _run_vanilla_llm(torch, args, task, device, reference, inputs, metrics, baseline):
     paths = sampled_candidate_paths(args.vanilla_llm_root, args.vanilla_llm_provider, task, args.best_of_k)
     missing_dir = Path(args.vanilla_llm_root) / args.vanilla_llm_provider / task
@@ -444,34 +420,12 @@ def _run_vanilla_llm(torch, args, task, device, reference, inputs, metrics, base
     )
 
 
-def _run_react_llm(torch, args, task, device, reference, inputs, metrics, baseline):
-    paths = sampled_candidate_paths(args.react_llm_root, args.react_llm_provider, task, args.best_of_k)
-    missing_dir = Path(args.react_llm_root) / args.react_llm_provider / task
-    return _run_sampled_llm_baseline(
-        torch,
-        args,
-        task,
-        device,
-        reference,
-        inputs,
-        metrics,
-        baseline,
-        paths,
-        args.react_llm_provider,
-        missing_dir,
-        "missing GPT-5 + ReAct candidates",
-        "no GPT-5 + ReAct candidate passed correctness",
-    )
-
-
 BASELINE_RUNNERS: dict[str, Callable] = {
     "pytorch_eager": _run_pytorch_eager,
     "torch_compile": _run_torch_compile,
     "kernmorph": _run_kernmorph,
     "flex_attention": _run_flex_attention,
-    "qimeng_attention": _run_qimeng_attention,
     "vanilla_llm": _run_vanilla_llm,
-    "react_llm": _run_react_llm,
 }
 
 
@@ -579,18 +533,10 @@ def _single_baseline_command(args, task: str, model: str, seq_len: int, baseline
         str(args.kernmorph_root),
         "--flex-attention-root",
         str(args.flex_attention_root),
-        "--qimeng-attention-root",
-        str(args.qimeng_attention_root),
-        "--qimeng-attention-provider",
-        args.qimeng_attention_provider,
         "--vanilla-llm-root",
         str(args.vanilla_llm_root),
         "--vanilla-llm-provider",
         args.vanilla_llm_provider,
-        "--react-llm-root",
-        str(args.react_llm_root),
-        "--react-llm-provider",
-        args.react_llm_provider,
         "--best-of-k",
         str(args.best_of_k),
         "--single-baseline",
@@ -728,12 +674,8 @@ def main() -> int:
     parser.add_argument("--torch-compile-mode", default="default")
     parser.add_argument("--kernmorph-root", type=Path, default=baseline_candidate_root("kernmorph"))
     parser.add_argument("--flex-attention-root", type=Path, default=baseline_candidate_root("flex_attention"))
-    parser.add_argument("--qimeng-attention-root", type=Path, default=baseline_candidate_root("qimeng_attention"))
-    parser.add_argument("--qimeng-attention-provider", default="gpt5")
     parser.add_argument("--vanilla-llm-root", type=Path, default=baseline_candidate_root("vanilla_llm"))
     parser.add_argument("--vanilla-llm-provider", default="gpt5")
-    parser.add_argument("--react-llm-root", type=Path, default=baseline_candidate_root("react_llm"))
-    parser.add_argument("--react-llm-provider", default="gpt5")
     parser.add_argument("--best-of-k", type=int, default=10)
     parser.add_argument("--output", default=None)
     parser.add_argument("--table-output", default=None)

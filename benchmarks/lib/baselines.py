@@ -44,18 +44,6 @@ BUILTIN_BASELINES: dict[str, BaselineSpec] = {
         kind="compiler",
         description="PyTorch FlexAttention baseline for attention variants.",
     ),
-    "qimeng_attention": BaselineSpec(
-        id="qimeng_attention",
-        display_name="Qimeng-Attention",
-        kind="llm",
-        description="LLM-generated attention kernels stored as external candidate files.",
-    ),
-    "react_llm": BaselineSpec(
-        id="react_llm",
-        display_name="GPT-5 + ReAct",
-        kind="llm",
-        description="Iterative LLM-generated rewrite candidates stored as external files.",
-    ),
     "kernmorph": BaselineSpec(
         id="kernmorph",
         display_name="KernMorph",
@@ -81,8 +69,6 @@ FLEX_ATTENTION_UNSUPPORTED_TASKS = {
     "sigmoid_attention": "FlexAttention does not model this non-softmax attention normalization in this baseline.",
     "combo": "FlexAttention support for this composite variant is not defined.",
 }
-
-QIMENG_ATTENTION_TASKS = FLEX_ATTENTION_CANDIDATE_TASKS | set(FLEX_ATTENTION_UNSUPPORTED_TASKS)
 
 
 def list_baselines() -> list[str]:
@@ -173,9 +159,3 @@ def flex_attention_support(task: str) -> tuple[bool, str | None]:
     if task not in FLEX_ATTENTION_CANDIDATE_TASKS:
         return False, "FlexAttention baseline is only defined for attention variants."
     return True, None
-
-
-def qimeng_attention_support(task: str) -> tuple[bool, str | None]:
-    if task in QIMENG_ATTENTION_TASKS:
-        return True, None
-    return False, "Qimeng-Attention baseline is only defined for attention variants."

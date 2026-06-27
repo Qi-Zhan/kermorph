@@ -182,12 +182,8 @@ def _args(tmp_path, mode="benchmark", baselines=None, device="cpu"):
         torch_compile_mode="default",
         kernmorph_root=tmp_path / "kernmorph" / "candidates",
         flex_attention_root=tmp_path / "flex_attention" / "candidates",
-        qimeng_attention_root=tmp_path / "qimeng_attention" / "candidates",
-        qimeng_attention_provider="gpt5",
         vanilla_llm_root=tmp_path / "vanilla_llm" / "candidates",
         vanilla_llm_provider="gpt5",
-        react_llm_root=tmp_path / "react_llm" / "candidates",
-        react_llm_provider="gpt5",
         best_of_k=10,
     )
 

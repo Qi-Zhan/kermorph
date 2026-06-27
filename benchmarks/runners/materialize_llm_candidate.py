@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
 from benchmarks.lib.baselines import baseline_candidate_root, baseline_generation_result_root  # noqa: E402
 
 
-LLM_BASELINES = ("vanilla_llm", "qimeng_attention", "react_llm")
+LLM_BASELINES = ("vanilla_llm",)
 
 
 def default_response_path(baseline: str, provider: str, task: str, sample: int) -> Path:

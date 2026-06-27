@@ -13,7 +13,7 @@ from benchmarks.lib.baselines import baseline_prompt_root  # noqa: E402
 from benchmarks.lib.config import TASK_ROOT, list_tasks, resolve_items  # noqa: E402
 
 
-LLM_PROMPT_BASELINES = ("vanilla_llm", "qimeng_attention", "react_llm")
+LLM_PROMPT_BASELINES = ("vanilla_llm",)
 
 
 METHOD_INPUT_FILES = ("source.py", "source_reference.py", "reference.py", "inputs.py")
