@@ -5,7 +5,11 @@ import argparse
 import ast
 import difflib
 import json
+import os
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -157,12 +161,81 @@ def run_sweep(args) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for task in tasks:
         for ablation in ablations:
-            record = run_one(task, ablation, args.max_candidates)
+            if args.case_timeout_seconds and args.case_timeout_seconds > 0:
+                record = _run_one_subprocess(args, task, ablation)
+            else:
+                record = run_one(task, ablation, args.max_candidates)
             records.append(record)
             write_record(record, args.output)
             if record.get("status") != "available" and not args.continue_on_error:
                 return records
     return records
+
+
+def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
+    output_dir = Path(args.output).parent
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="rq3_case_", suffix=".jsonl", dir=output_dir, delete=False) as handle:
+        tmp_output = Path(handle.name)
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--tasks",
+        task,
+        "--ablations",
+        ablation,
+        "--max-candidates",
+        str(args.max_candidates),
+        "--output",
+        str(tmp_output),
+        "--case-timeout-seconds",
+        "0",
+        "--continue-on-error",
+    ]
+    start = time.perf_counter()
+    process = subprocess.Popen(
+        command,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    timed_out = False
+    try:
+        _stdout, stderr = process.communicate(timeout=args.case_timeout_seconds)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            _stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            _stdout, stderr = process.communicate()
+
+    try:
+        rows = [json.loads(line) for line in tmp_output.read_text(encoding="utf-8").splitlines() if line.strip()]
+    finally:
+        tmp_output.unlink(missing_ok=True)
+    if rows:
+        return rows[-1]
+    if timed_out:
+        return {
+            "task": task,
+            "ablation": ablation,
+            "max_candidates": args.max_candidates,
+            "status": "timeout",
+            "time_s": time.perf_counter() - start,
+            "reason": f"case timeout after {args.case_timeout_seconds:g}s",
+        }
+    return {
+        "task": task,
+        "ablation": ablation,
+        "max_candidates": args.max_candidates,
+        "status": "error",
+        "time_s": time.perf_counter() - start,
+        "reason": (stderr or "case subprocess failed without writing a record")[:4000],
+    }
 
 
 def _markdown_table(records: list[dict[str, Any]]) -> str:
@@ -217,6 +290,12 @@ def main() -> int:
     parser.add_argument("--output", default="results/rq3_synthesis.jsonl")
     parser.add_argument("--table-output", default=None)
     parser.add_argument("--continue-on-error", action="store_true")
+    parser.add_argument(
+        "--case-timeout-seconds",
+        type=float,
+        default=0.0,
+        help="Optional wall-clock timeout per task/ablation case. A timed-out case is recorded and the sweep continues.",
+    )
     args = parser.parse_args()
 
     records = run_sweep(args)
