@@ -163,6 +163,34 @@ class SynthesisConfig:
     """Controls the outer enumerate-and-check synthesis loop."""
 
     max_candidates: int = 64
+    ablation: str = "full"
+    collect_stats: bool = False
+
+
+@dataclass
+class SynthesisStats:
+    """Lightweight counters for RQ3 synthesis-efficiency experiments."""
+
+    ablation: str = "full"
+    delta_groups: int = 0
+    splice_options: int = 0
+    rendered_candidates: int = 0
+    verified_candidates: int = 0
+    accepted_rank: int | None = None
+    limit_reached: bool = False
+
+    def summary(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "ablation": self.ablation,
+            "delta_groups": self.delta_groups,
+            "splice_options": self.splice_options,
+            "rendered_candidates": self.rendered_candidates,
+            "verified_candidates": self.verified_candidates,
+            "limit_reached": self.limit_reached,
+        }
+        if self.accepted_rank is not None:
+            result["accepted_rank"] = self.accepted_rank
+        return result
 
 
 _COMPOSE_SPLICES_PER_LOWERING = 24
@@ -240,6 +268,10 @@ class CandidateGenerator(Protocol):
 class SourcePatchCandidateGenerator:
     """Default synthesis strategy: turn collected evidence into value-flow splices."""
 
+    def __init__(self, config: SynthesisConfig | None = None, stats: SynthesisStats | None = None) -> None:
+        self.config = config or SynthesisConfig()
+        self.stats = stats
+
     def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
         if not inputs.delta_lowerings:
             patch = SynthesisPatch(splices=(), metadata={"strategy": "no_delta"})
@@ -251,7 +283,11 @@ class SourcePatchCandidateGenerator:
             )
             return
 
-        for index, patch in enumerate(enumerate_synthesis_patches(inputs, function_name=function_name)):
+        for index, patch in enumerate(
+            enumerate_synthesis_patches(inputs, function_name=function_name, config=self.config, stats=self.stats)
+        ):
+            if self.stats is not None:
+                self.stats.rendered_candidates += 1
             candidate_source = render_candidate_source(inputs.source_program, patch, function_name=function_name)
             artifact_source = _render_artifact_source(inputs, patch, function_name=function_name)
             yield ProgramCandidate(
@@ -431,7 +467,8 @@ class ProgramSynthesisLoop:
         config: SynthesisConfig | None = None,
     ) -> None:
         self.config = config or SynthesisConfig()
-        self.generator = generator or SourcePatchCandidateGenerator()
+        self.stats = SynthesisStats(ablation=self.config.ablation) if self.config.collect_stats else None
+        self.generator = generator or SourcePatchCandidateGenerator(config=self.config, stats=self.stats)
         self.verifier = verifier or CandidateVerifier()
 
     def run(self, inputs: SynthesisInputs, function_name: str) -> "CandidateSynthesis":
@@ -440,12 +477,17 @@ class ProgramSynthesisLoop:
         try:
             for index, candidate in enumerate(candidates):
                 if index >= self.config.max_candidates:
+                    if self.stats is not None:
+                        self.stats.limit_reached = True
                     return CandidateSynthesis(
                         status="unavailable",
                         reason=f"candidate limit reached: {self.config.max_candidates}",
                         attempts=tuple(attempts),
+                        stats=self.stats.summary() if self.stats is not None else None,
                     )
                 verification = self.verifier.verify(candidate, inputs, function_name)
+                if self.stats is not None:
+                    self.stats.verified_candidates += 1
                 attempts.append(
                     {
                         "candidate": candidate.summary(),
@@ -453,17 +495,30 @@ class ProgramSynthesisLoop:
                     }
                 )
                 if verification.passed:
+                    if self.stats is not None:
+                        self.stats.accepted_rank = index + 1
                     return CandidateSynthesis(
                         status="available",
                         candidate_source=candidate.artifact_source or candidate.source,
                         verification=verification.summary(),
                         attempts=tuple(attempts),
+                        stats=self.stats.summary() if self.stats is not None else None,
                     )
         except UnsupportedSynthesisError as exc:
-            return CandidateSynthesis(status="unavailable", reason=str(exc), attempts=tuple(attempts))
+            return CandidateSynthesis(
+                status="unavailable",
+                reason=str(exc),
+                attempts=tuple(attempts),
+                stats=self.stats.summary() if self.stats is not None else None,
+            )
 
         reason = "candidate generator produced no candidates" if not attempts else "no candidate passed verification"
-        return CandidateSynthesis(status="unavailable", reason=reason, attempts=tuple(attempts))
+        return CandidateSynthesis(
+            status="unavailable",
+            reason=reason,
+            attempts=tuple(attempts),
+            stats=self.stats.summary() if self.stats is not None else None,
+        )
 
 
 def _artifact_verification_seq_lens(task_name: str) -> tuple[int, ...]:
@@ -489,6 +544,7 @@ class CandidateSynthesis:
     reason: str | None = None
     verification: dict | None = None
     attempts: tuple[dict[str, Any], ...] = ()
+    stats: dict[str, Any] | None = None
 
     def summary(self) -> dict:
         result: dict[str, Any] = {"status": self.status}
@@ -498,6 +554,8 @@ class CandidateSynthesis:
             result["verification"] = self.verification
         if self.attempts:
             result["attempts"] = list(self.attempts)
+        if self.stats:
+            result["stats"] = self.stats
         return result
 
 
@@ -545,13 +603,19 @@ def _render_artifact_source(inputs: SynthesisInputs, patch: SynthesisPatch, func
 def enumerate_synthesis_patches(
     inputs: SynthesisInputs,
     function_name: str,
+    config: SynthesisConfig | None = None,
+    stats: SynthesisStats | None = None,
 ) -> Iterable[SynthesisPatch]:
     """Enumerate source value-flow splice candidates from compiled delta programs."""
     del function_name
+    config = config or SynthesisConfig()
     source_bindings = build_source_binding_context(inputs.source_program, inputs.source_runtime.capture)
     source_values = build_source_value_graph(inputs.source_program)
     yielded_signatures: set[str] = set()
-    groups, failures = _collect_splice_groups(inputs, source_bindings, source_values)
+    groups, failures = _collect_splice_groups(inputs, source_bindings, source_values, config)
+    if stats is not None:
+        stats.delta_groups = len(groups)
+        stats.splice_options = sum(len(group.options) for group in groups)
     if not groups:
         if failures:
             raise UnsupportedSynthesisError(
@@ -571,12 +635,13 @@ def enumerate_synthesis_patches(
         yielded_signatures.add(signature)
         yield patch
 
-    for patch in _enumerate_composed_patches(inputs, groups):
-        signature = _patch_signature(patch)
-        if signature in yielded_signatures:
-            continue
-        yielded_signatures.add(signature)
-        yield patch
+    if config.ablation != "no_composition":
+        for patch in _enumerate_composed_patches(inputs, groups):
+            signature = _patch_signature(patch)
+            if signature in yielded_signatures:
+                continue
+            yielded_signatures.add(signature)
+            yield patch
 
     for group in groups:
         for option in group.options[1:]:
@@ -709,6 +774,7 @@ def _collect_splice_groups(
     inputs: SynthesisInputs,
     source_bindings: SourceBindingContext,
     source_values: SourceValueGraph,
+    config: SynthesisConfig,
 ) -> tuple[list[_LoweringSpliceGroup], list[str]]:
     groups: list[_LoweringSpliceGroup] = []
     failures: list[str] = []
@@ -818,6 +884,7 @@ def _collect_splice_groups(
                 lowering,
                 helper_name,
                 lowering_index,
+                config,
             ),
             lambda: _single_splice_options(
                 _enumerate_expression_delta_splices(
@@ -1390,12 +1457,13 @@ def _enumerate_delta_splice_options(
     lowering: DeltaLowering,
     helper_name: str,
     lowering_index: int,
+    config: SynthesisConfig,
 ) -> Iterable[_SpliceOption]:
     if lowering.region.kind != "insertion":
         return
     failures: list[str] = []
     yielded = False
-    slots = tuple(_source_slot_candidates(inputs, source_values, computation, lowering))
+    slots = tuple(_source_slot_candidates(inputs, source_values, computation, lowering, config))
     if not slots:
         raise UnsupportedSynthesisError("no source slots are compatible with compiled delta inputs")
     for slot in slots:
@@ -1417,7 +1485,13 @@ def _enumerate_delta_splice_options(
                 yielded = True
                 slot_with_args = _slot_with_kernel_arguments(slot, load_kernel_arguments)
                 bindings = {**load_bindings, **index_bindings}
-                for scale_option in _source_delta_scale_binding_options(inputs, source_values, slot_with_args, computation):
+                for scale_option in _source_delta_scale_binding_options(
+                    inputs,
+                    source_values,
+                    slot_with_args,
+                    computation,
+                    config,
+                ):
                     slot_for_splice = _slot_with_kernel_arguments(slot_with_args, scale_option.kernel_arguments)
                     scaled_bindings = {**bindings, **scale_option.bindings}
                     simple_splice = _build_delta_splice(
@@ -1429,16 +1503,17 @@ def _enumerate_delta_splice_options(
                         scaled_bindings,
                     )
                     yield _SpliceOption((simple_splice,))
-                    yield from _multi_use_value_flow_options_for_slot(
-                        inputs,
-                        source_values,
-                        computation,
-                        lowering,
-                        helper_name,
-                        slot_for_splice,
-                        scaled_bindings,
-                        lowering_index,
-                    )
+                    if config.ablation != "no_multi_use_rewrite":
+                        yield from _multi_use_value_flow_options_for_slot(
+                            inputs,
+                            source_values,
+                            computation,
+                            lowering,
+                            helper_name,
+                            slot_for_splice,
+                            scaled_bindings,
+                            lowering_index,
+                        )
         except UnsupportedSynthesisError as exc:
             failures.append(f"{slot.value_name}@{slot.producer_node_id}: {exc}")
             continue
@@ -1496,9 +1571,17 @@ def _source_delta_scale_binding_options(
     source_values: SourceValueGraph,
     slot: SourceValueSlot,
     computation: DeltaComputation,
+    config: SynthesisConfig | None = None,
 ) -> tuple[_ScaleBindingOption, ...]:
+    config = config or SynthesisConfig()
     if _SOURCE_DELTA_SCALE_SYMBOL not in _collect_scalar_symbols(computation.value):
         return (_ScaleBindingOption({}),)
+    if config.ablation == "no_scale_recovery":
+        return (
+            _ScaleBindingOption(
+                {_scalar_placeholder(_SOURCE_DELTA_SCALE_SYMBOL): ast.Constant(value=1.0)}
+            ),
+        )
 
     placeholder = _scalar_placeholder(_SOURCE_DELTA_SCALE_SYMBOL)
     return tuple(
@@ -4297,7 +4380,9 @@ def _source_slot_candidates(
     source_values: SourceValueGraph,
     computation: DeltaComputation,
     lowering: DeltaLowering,
+    config: SynthesisConfig | None = None,
 ) -> Iterable[SourceValueSlot]:
+    config = config or SynthesisConfig()
     seen: set[tuple[SourceNodeId, SourceNodeId | None, SourceNodeId | None, str, str]] = set()
 
     def collect_slots(source_node_id: SourceNodeId) -> list[SourceValueSlot]:
@@ -4312,15 +4397,16 @@ def _source_slot_candidates(
             )
             if key in seen:
                 continue
-            if not _source_slot_is_compatible(inputs, slot, computation, lowering):
+            if config.ablation != "no_shape_rank_filter" and not _source_slot_is_compatible(inputs, slot, computation, lowering):
                 continue
             seen.add(key)
             result.append(slot)
         return result
 
-    correspondence_node = _source_node_from_correspondence(inputs, lowering)
-    if correspondence_node is not None:
-        yield from collect_slots(correspondence_node)
+    if config.ablation != "no_correspondence_priority":
+        correspondence_node = _source_node_from_correspondence(inputs, lowering)
+        if correspondence_node is not None:
+            yield from collect_slots(correspondence_node)
 
     runtime_slots: list[SourceValueSlot] = []
     for snapshot in inputs.source_runtime.capture.snapshots:

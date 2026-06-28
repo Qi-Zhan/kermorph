@@ -166,9 +166,34 @@ def _check_callable(torch, fn: Callable, reference: Callable, inputs: tuple[Any,
             comparison = metrics.compare(actual, expected, dtype)
         except Exception as exc:  # noqa: BLE001 - one bad baseline should become one record.
             if device.startswith("cuda"):
-                torch.cuda.empty_cache()
+                _clear_cuda_cache(torch, device)
             return {"status": "correctness_error", "reason": str(exc)}
     return {"status": "ok" if bool(comparison.get("passed")) else "correctness_failed", **comparison}
+
+
+def _clear_cuda_cache(torch, device: str) -> None:
+    if not device.startswith("cuda"):
+        return
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        return
+
+
+def _time_without_correctness(torch, args, fn: Callable, inputs: tuple[Any, ...], metrics, device: str) -> dict[str, Any]:
+    def invoke():
+        return fn(*inputs)
+
+    with torch.no_grad():
+        for _ in range(args.warmup):
+            unwrap_output(invoke())
+        latency_ms = _time_callable(invoke, args.repeat, device)
+    return {
+        "status": "ok",
+        "correctness_checked": False,
+        "latency_ms": float(latency_ms),
+        **metrics.timing(latency_ms),
+    }
 
 
 def _evaluate_callable(
@@ -180,6 +205,13 @@ def _evaluate_callable(
     metrics,
     device: str,
 ) -> dict[str, Any]:
+    if args.mode == "benchmark" and getattr(args, "benchmark_speed_only", False):
+        try:
+            return _time_without_correctness(torch, args, fn, inputs, metrics, device)
+        except Exception as exc:  # noqa: BLE001 - speed-only runs still report one row per baseline.
+            _clear_cuda_cache(torch, device)
+            return {"status": "error", "correctness_checked": False, "reason": str(exc)}
+
     correctness = _check_callable(torch, fn, reference, inputs, metrics, args.dtype, device)
     if args.mode == "correctness" or correctness.get("status") != "ok":
         if correctness.get("status") == "correctness_failed":
@@ -230,8 +262,7 @@ def _run_torch_compile(
         compiled = _compile_reference(torch, reference, args.torch_compile_mode)
         result = _evaluate_callable(torch, args, compiled, reference, inputs, metrics, device)
     except Exception as exc:  # noqa: BLE001 - report compiler failure as data.
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
+        _clear_cuda_cache(torch, device)
         result = {"status": "error", "reason": str(exc)}
     return {**record, **result}
 
@@ -257,8 +288,7 @@ def _run_external_candidate(
         candidate = load_callable(record["candidate"])
         result = _evaluate_callable(torch, args, candidate, reference, inputs, metrics, device)
     except Exception as exc:  # noqa: BLE001 - each candidate should emit a result record.
-        if device.startswith("cuda"):
-            torch.cuda.empty_cache()
+        _clear_cuda_cache(torch, device)
         result = {"status": "error", "reason": str(exc)}
     return {**record, **result}
 
@@ -546,6 +576,8 @@ def _single_baseline_command(args, task: str, model: str, seq_len: int, baseline
     ]
     if args.allow_cpu:
         command.append("--allow-cpu")
+    if getattr(args, "benchmark_speed_only", False):
+        command.append("--benchmark-speed-only")
     return command
 
 
@@ -684,6 +716,11 @@ def main() -> int:
     parser.add_argument("--table-output", default=None)
     parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument("--baseline-timeout-seconds", type=float, default=60.0)
+    parser.add_argument(
+        "--benchmark-speed-only",
+        action="store_true",
+        help="In benchmark mode, time baselines without running dense reference correctness preflight.",
+    )
     parser.add_argument("--single-baseline", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 

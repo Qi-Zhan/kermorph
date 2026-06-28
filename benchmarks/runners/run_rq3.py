@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import ast
+import difflib
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.lib.config import TASK_ROOT, list_tasks, resolve_items  # noqa: E402
+from benchmarks.runners.sweep import write_record  # noqa: E402
+from kernmorph.pipeline import collect_synthesis_inputs_for_task  # noqa: E402
+from kernmorph.synthesis import SynthesisConfig, synthesize_candidate_for_task  # noqa: E402
+
+
+ABLATIONS = (
+    "full",
+    "no_correspondence_priority",
+    "no_shape_rank_filter",
+    "no_composition",
+    "no_multi_use_rewrite",
+    "no_scale_recovery",
+)
+
+
+def run_one(task: str, ablation: str, max_candidates: int) -> dict[str, Any]:
+    start = time.perf_counter()
+    task_dir = TASK_ROOT / task
+    base = {
+        "task": task,
+        "ablation": ablation,
+        "max_candidates": max_candidates,
+    }
+    try:
+        inputs = collect_synthesis_inputs_for_task(task_dir)
+        synthesis = synthesize_candidate_for_task(
+            inputs,
+            config=SynthesisConfig(
+                max_candidates=max_candidates,
+                ablation=ablation,
+                collect_stats=True,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - RQ3 records unavailable cases as data.
+        return {
+            **base,
+            "status": "error",
+            "time_s": time.perf_counter() - start,
+            "reason": str(exc),
+        }
+
+    elapsed = time.perf_counter() - start
+    summary = synthesis.summary()
+    stats = dict(summary.get("stats") or {})
+    record = {
+        **base,
+        "status": "available" if synthesis.status == "available" else synthesis.status,
+        "time_s": elapsed,
+        "attempts": len(synthesis.attempts),
+        "verified_candidates": stats.get("verified_candidates", len(synthesis.attempts)),
+        "accepted_rank": stats.get("accepted_rank"),
+        "groups": stats.get("delta_groups", 0),
+        "splice_options": stats.get("splice_options", 0),
+        "rendered_candidates": stats.get("rendered_candidates", 0),
+        "limit_reached": bool(stats.get("limit_reached", False)),
+    }
+    if synthesis.reason:
+        record["reason"] = synthesis.reason
+    if synthesis.candidate_source:
+        patch = _accepted_patch(summary)
+        record.update(_patch_quality(task_dir / "source.py", synthesis.candidate_source, patch))
+    return record
+
+
+def _accepted_patch(summary: dict[str, Any]) -> dict[str, Any]:
+    attempts = summary.get("attempts") or []
+    for attempt in attempts:
+        verification = attempt.get("verification", {})
+        if verification.get("status") != "passed":
+            continue
+        candidate = attempt.get("candidate", {})
+        metadata = candidate.get("metadata", {})
+        patch = metadata.get("patch")
+        return patch if isinstance(patch, dict) else {}
+    return {}
+
+
+def _patch_quality(source_path: Path, candidate_source: str, patch: dict[str, Any]) -> dict[str, Any]:
+    source_text = source_path.read_text(encoding="utf-8")
+    source_lines = source_text.splitlines()
+    candidate_lines = candidate_source.splitlines()
+    grouped = list(difflib.SequenceMatcher(None, source_lines, candidate_lines).get_grouped_opcodes(n=0))
+    changed_lines = 0
+    for group in grouped:
+        for tag, _i1, _i2, j1, j2 in group:
+            if tag != "equal":
+                changed_lines += j2 - j1
+
+    patch_splices = patch.get("splices") or []
+    patch_helpers = patch.get("helper_functions") or []
+    patch_args = patch.get("kernel_arguments") or []
+    ast_helpers = _helper_count(source_text, candidate_source)
+    ast_new_args = _new_generated_kernel_args(source_text, candidate_source)
+    return {
+        "changed_lines": changed_lines,
+        "changed_hunks": len(grouped),
+        "splice_sites": len(patch_splices),
+        "accepted_splices": len(patch_splices),
+        "helpers": max(len(patch_helpers), ast_helpers),
+        "new_args": max(len(patch_args), ast_new_args),
+    }
+
+
+def _helper_count(source_text: str, candidate_source: str) -> int:
+    source_functions = _top_level_function_names(source_text)
+    candidate_functions = _top_level_function_names(candidate_source)
+    return len([name for name in candidate_functions - source_functions if name != "generated_kernel"])
+
+
+def _new_generated_kernel_args(source_text: str, candidate_source: str) -> int:
+    source_args = _function_args(source_text, "run_kernmorph_source")
+    candidate_args = _function_args(candidate_source, "generated_kernel")
+    if source_args is None or candidate_args is None:
+        return 0
+    return max(0, len(candidate_args) - len(source_args))
+
+
+def _top_level_function_names(source: str) -> set[str]:
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return set()
+    return {node.name for node in module.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def _function_args(source: str, name: str) -> list[str] | None:
+    try:
+        module = ast.parse(source)
+    except SyntaxError:
+        return None
+    for node in module.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return [arg.arg for arg in node.args.args]
+    return None
+
+
+def run_sweep(args) -> list[dict[str, Any]]:
+    tasks = resolve_items(args.tasks, list_tasks())
+    ablations = resolve_items(args.ablations, list(ABLATIONS))
+    records: list[dict[str, Any]] = []
+    for task in tasks:
+        for ablation in ablations:
+            record = run_one(task, ablation, args.max_candidates)
+            records.append(record)
+            write_record(record, args.output)
+            if record.get("status") != "available" and not args.continue_on_error:
+                return records
+    return records
+
+
+def _markdown_table(records: list[dict[str, Any]]) -> str:
+    columns = [
+        "task",
+        "ablation",
+        "status",
+        "time_s",
+        "verified_candidates",
+        "accepted_rank",
+        "groups",
+        "splice_options",
+        "changed_lines",
+        "changed_hunks",
+        "splice_sites",
+        "helpers",
+        "new_args",
+        "reason",
+    ]
+    rows = [columns, ["---"] * len(columns)]
+    for record in records:
+        rows.append([_format_cell(record.get(column)) for column in columns])
+    widths = [max(len(row[index]) for row in rows) for index in range(len(columns))]
+    return "\n".join(
+        "| " + " | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) + " |"
+        for row in rows
+    )
+
+
+def _format_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    text = str(value).replace("\n", " ")
+    return text[:160]
+
+
+def write_table(records: list[dict[str, Any]], output_path: str | None) -> None:
+    if not output_path:
+        return
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_markdown_table(records) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run RQ3 synthesis ablation and patch-quality experiments.")
+    parser.add_argument("--tasks", nargs="+", default=["all"])
+    parser.add_argument("--ablations", nargs="+", default=["all"])
+    parser.add_argument("--max-candidates", type=int, default=64)
+    parser.add_argument("--output", default="results/rq3_synthesis.jsonl")
+    parser.add_argument("--table-output", default=None)
+    parser.add_argument("--continue-on-error", action="store_true")
+    args = parser.parse_args()
+
+    records = run_sweep(args)
+    write_table(records, args.table_output)
+    return 0 if all(record.get("status") == "available" for record in records) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

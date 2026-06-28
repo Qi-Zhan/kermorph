@@ -126,6 +126,35 @@ def test_benchmark_times_only_after_correctness_passes(monkeypatch, tmp_path):
     assert all("speedup_vs_pytorch" not in record for record in records)
 
 
+def test_benchmark_speed_only_skips_reference_preflight(monkeypatch, tmp_path):
+    args = _args(tmp_path, baselines=["pytorch_eager"])
+    args.benchmark_speed_only = True
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: float(fn()))
+
+    def fail_reference(_x):
+        raise AssertionError("speed-only benchmark should not run reference")
+
+    monkeypatch.setattr(runner, "load_reference", lambda task: fail_reference)
+    monkeypatch.setattr(runner, "load_eager", lambda task: lambda x: x + 1)
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "ok"
+    assert records[0]["correctness_checked"] is False
+    assert records[0]["latency_ms"] == 2.0
+
+
+def test_single_baseline_command_forwards_benchmark_speed_only(tmp_path):
+    args = _args(tmp_path, baselines=["pytorch_eager"])
+    args.benchmark_speed_only = True
+    baseline = runner.resolve_baselines(["pytorch_eager"])[0]
+
+    command = runner._single_baseline_command(args, "toy", "toy_model", 8, baseline)
+
+    assert "--benchmark-speed-only" in command
+
+
 def test_pytorch_eager_benchmark_uses_task_eager_adapter(monkeypatch, tmp_path):
     args = _args(tmp_path, baselines=["pytorch_eager"])
     _patch_common_runner_deps(monkeypatch)
@@ -230,6 +259,7 @@ def _args(tmp_path, mode="benchmark", baselines=None, device="cpu"):
         vanilla_llm_root=tmp_path / "vanilla_llm" / "candidates",
         vanilla_llm_provider="gpt5",
         best_of_k=10,
+        benchmark_speed_only=False,
     )
 
 
