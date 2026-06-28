@@ -214,7 +214,10 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
             _stdout, stderr = process.communicate()
 
     try:
-        rows = [json.loads(line) for line in tmp_output.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if tmp_output.exists():
+            rows = [json.loads(line) for line in tmp_output.read_text(encoding="utf-8").splitlines() if line.strip()]
+        else:
+            rows = []
     finally:
         tmp_output.unlink(missing_ok=True)
     if rows:
