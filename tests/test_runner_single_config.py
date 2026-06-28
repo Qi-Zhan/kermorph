@@ -126,6 +126,51 @@ def test_benchmark_times_only_after_correctness_passes(monkeypatch, tmp_path):
     assert all("speedup_vs_pytorch" not in record for record in records)
 
 
+def test_pytorch_eager_benchmark_uses_task_eager_adapter(monkeypatch, tmp_path):
+    args = _args(tmp_path, baselines=["pytorch_eager"])
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "load_reference", lambda task: lambda x: x)
+    monkeypatch.setattr(runner, "load_eager", lambda task: lambda x: x + 1)
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: float(fn()))
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "ok"
+    assert records[0]["latency_ms"] == 2.0
+    assert records[0]["eager_adapter"] == "benchmarks.tasks.toy.eager:eager"
+
+
+def test_pytorch_eager_correctness_mode_ignores_task_eager_adapter(monkeypatch, tmp_path):
+    args = _args(tmp_path, mode="correctness", baselines=["pytorch_eager"])
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "load_reference", lambda task: lambda x: x)
+
+    def fail_load_eager(_task):
+        raise AssertionError("correctness mode should keep using reference")
+
+    monkeypatch.setattr(runner, "load_eager", fail_load_eager)
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "ok"
+    assert "eager_adapter" not in records[0]
+    assert "latency_ms" not in records[0]
+
+
+def test_pytorch_eager_benchmark_falls_back_to_reference_without_adapter(monkeypatch, tmp_path):
+    args = _args(tmp_path, baselines=["pytorch_eager"])
+    _patch_common_runner_deps(monkeypatch)
+    monkeypatch.setattr(runner, "load_reference", lambda task: lambda x: x)
+    monkeypatch.setattr(runner, "load_eager", lambda task: None)
+    monkeypatch.setattr(runner, "_time_callable", lambda fn, repeat, device: float(fn()))
+
+    records = runner.run_one(args, "toy")
+
+    assert records[0]["status"] == "ok"
+    assert records[0]["latency_ms"] == 1.0
+    assert "eager_adapter" not in records[0]
+
+
 def test_correctness_mode_returns_json_record_for_candidate_errors(monkeypatch, tmp_path):
     args = _args(tmp_path, mode="correctness", baselines=["kernmorph"])
     _write_candidate(args.kernmorph_root, "toy")
@@ -196,6 +241,7 @@ def _patch_common_runner_deps(monkeypatch, torch_module=torch, metrics=None, dev
     monkeypatch.setattr(runner, "load_inputs", lambda task: _make_inputs)
     monkeypatch.setattr(runner, "load_metrics", lambda task: metrics or _Metrics())
     monkeypatch.setattr(runner, "load_reference", lambda task: lambda x: x)
+    monkeypatch.setattr(runner, "load_eager", lambda task: None)
 
 
 def _write_candidate(root, task):

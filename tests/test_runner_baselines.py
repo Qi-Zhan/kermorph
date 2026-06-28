@@ -728,6 +728,7 @@ def _patch_common_runner_deps(monkeypatch):
     monkeypatch.setattr(runner, "load_inputs", lambda task: _make_inputs)
     monkeypatch.setattr(runner, "load_metrics", lambda task: _Metrics())
     monkeypatch.setattr(runner, "load_reference", lambda task: (lambda x: x))
+    monkeypatch.setattr(runner, "load_eager", lambda task: None)
 
 
 def _make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):

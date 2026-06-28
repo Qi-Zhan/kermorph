@@ -71,7 +71,7 @@ uv run python benchmarks/runners/run.py \
   --baselines pytorch_eager torch_compile flex_attention vanilla_llm kernmorph \
   --dtype fp16 \
   --best-of-k 10 \
-  --baseline-timeout-seconds 900 \
+  --baseline-timeout-seconds 60 \
   --continue-on-error \
   --output results/smoke.jsonl
 ```
@@ -87,7 +87,7 @@ uv run python benchmarks/runners/run.py \
   --baselines pytorch_eager torch_compile flex_attention vanilla_llm kernmorph \
   --dtype fp16 \
   --best-of-k 10 \
-  --baseline-timeout-seconds 900 \
+  --baseline-timeout-seconds 60 \
   --continue-on-error \
   --output results/full.jsonl \
   --table-output results/full.md

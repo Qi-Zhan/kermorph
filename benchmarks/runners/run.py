@@ -34,7 +34,7 @@ from benchmarks.lib.config import (  # noqa: E402
 from benchmarks.lib.deps import require_torch  # noqa: E402
 from benchmarks.lib.imports import load_callable  # noqa: E402
 from benchmarks.lib.runtime import pick_device, unwrap_output  # noqa: E402
-from benchmarks.lib.tasks import load_inputs, load_metrics, load_reference  # noqa: E402
+from benchmarks.lib.tasks import load_eager, load_inputs, load_metrics, load_reference  # noqa: E402
 from benchmarks.runners.sweep import format_float, iter_sweep_points, resolve_seq_lens, write_record, write_table  # noqa: E402
 
 
@@ -207,7 +207,10 @@ def _run_pytorch_eager(
     baseline: BaselineSpec,
 ) -> dict[str, Any]:
     record = _base_record(args, baseline, task, device)
-    return {**record, **_evaluate_callable(torch, args, reference, reference, inputs, metrics, device)}
+    eager = None if args.mode == "correctness" else load_eager(task)
+    if eager is not None:
+        record["eager_adapter"] = f"benchmarks.tasks.{task}.eager:eager"
+    return {**record, **_evaluate_callable(torch, args, eager or reference, reference, inputs, metrics, device)}
 
 
 def _run_torch_compile(
@@ -680,7 +683,7 @@ def main() -> int:
     parser.add_argument("--output", default=None)
     parser.add_argument("--table-output", default=None)
     parser.add_argument("--continue-on-error", action="store_true")
-    parser.add_argument("--baseline-timeout-seconds", type=float, default=0.0)
+    parser.add_argument("--baseline-timeout-seconds", type=float, default=60.0)
     parser.add_argument("--single-baseline", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
