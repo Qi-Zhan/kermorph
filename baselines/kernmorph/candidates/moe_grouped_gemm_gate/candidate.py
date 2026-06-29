@@ -102,7 +102,7 @@ def group_gemm_fn(group_A, group_B):
     return group_C
 
 @triton.jit
-def _kernmorph_moe_source_kernel(x, expert_weight, expert_ids, output, expert_bias, gate, __km_shape_expert_bias_dim_1, tokens: tl.constexpr, K: tl.constexpr, N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr):
+def _kernmorph_moe_source_kernel(x, expert_weight, expert_ids, output, tokens: tl.constexpr, K: tl.constexpr, N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr):
     token = tl.program_id(0)
     n_block = tl.program_id(1)
     offs_n = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -113,20 +113,54 @@ def _kernmorph_moe_source_kernel(x, expert_weight, expert_ids, output, expert_bi
         x_vals = tl.load(x + token * K + offs_k, mask=offs_k < K, other=0.0).to(tl.float32)
         w_vals = tl.load(expert_weight + expert * K * N + offs_k[:, None] * N + offs_n[None, :], mask=(offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0).to(tl.float32)
         acc += tl.sum(x_vals[:, None] * w_vals, axis=0)
-    acc = _kernmorph_delta_1(tl.load(expert_ids + token), tl.load(expert_bias + (__km_shape_expert_bias_dim_1 * tl.load(expert_ids + token) + offs_n)), acc, tl.load(gate + token))
     tl.store(output + token * N + offs_n, acc, mask=offs_n < N)
+
+@triton.jit
+def _kernmorph_moe_grouped_gemm_source_kernel(x, expert_weight, expert_ids, output, expert_bias, gate, __km_shape_expert_bias_dim_1, tokens: tl.constexpr, K: tl.constexpr, N: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(tokens, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + pid % num_pid_in_group % group_size_m
+    pid_n = pid % num_pid_in_group // group_size_m
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    expert = tl.load(expert_ids + pid_m * BLOCK_M)
+    x_ptrs = x + offs_m[:, None] * K + offs_k[None, :]
+    w_ptrs = expert_weight + expert * K * N + offs_k[:, None] * N + offs_n[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for start_k in range(0, K, BLOCK_K):
+        k_mask = offs_k < K - start_k
+        x_vals = tl.load(x_ptrs, mask=(offs_m[:, None] < tokens) & k_mask[None, :], other=0.0)
+        w_vals = tl.load(w_ptrs, mask=k_mask[:, None] & (offs_n[None, :] < N), other=0.0)
+        acc = tl.dot(x_vals, w_vals, acc, input_precision='ieee')
+        x_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K * N
+    out_vals = acc
+    out_ptrs = output + offs_m[:, None] * N + offs_n[None, :]
+    out_mask = (offs_m[:, None] < tokens) & (offs_n[None, :] < N)
+    out_vals = _kernmorph_delta_1(tl.load(expert_ids + offs_m[:, None]), tl.load(expert_bias + (__km_shape_expert_bias_dim_1 * tl.load(expert_ids + offs_m[:, None]) + offs_n[None, :])), out_vals, tl.load(gate + offs_m[:, None]))
+    tl.store(out_ptrs, out_vals, mask=out_mask)
 
 def generated_kernel(x, expert_weight, expert_bias, expert_ids, gate, params):
     x = x.detach().contiguous()
     expert_weight = expert_weight.detach().contiguous()
     expert_ids = expert_ids.detach().contiguous()
     tokens, K = (int(dim) for dim in x.shape)
+    experts = int(expert_weight.shape[0])
     N = int(expert_weight.shape[2])
     output = torch.empty((tokens, N), device=x.device, dtype=x.dtype)
-    block_k = min(32, triton.next_power_of_2(K))
-    block_n = min(16, triton.next_power_of_2(N))
-    grid = (tokens, triton.cdiv(N, block_n))
-    _kernmorph_moe_source_kernel[grid](x, expert_weight, expert_ids, output, expert_bias, gate, int(expert_bias.shape[1]), tokens, K, N, BLOCK_K=block_k, BLOCK_N=block_n)
+    tokens_per_expert = (tokens + experts - 1) // experts
+    block_m = min(32, max(1, tokens_per_expert & -tokens_per_expert))
+    block_n = 64 if N < 128 else 128
+    block_k = 64
+    group_size_m = 4
+    grid = (triton.cdiv(tokens, block_m) * triton.cdiv(N, block_n),)
+    _kernmorph_moe_grouped_gemm_source_kernel[grid](x, expert_weight, expert_ids, output, expert_bias, gate, int(expert_bias.shape[1]), tokens, K, N, BLOCK_M=block_m, BLOCK_K=block_k, BLOCK_N=block_n, GROUP_SIZE_M=group_size_m)
     return output
 tma_configs = [triton.Config({'BLOCK_SIZE_M': BM, 'BLOCK_SIZE_N': BN, 'BLOCK_SIZE_K': BK}, num_stages=s, num_warps=w) for BM in [128] for BN in [128, 256] for BK in [64, 128] for s in [3, 4] for w in [4, 8]]
 

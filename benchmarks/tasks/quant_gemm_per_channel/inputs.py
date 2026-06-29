@@ -2,6 +2,8 @@ from copy import deepcopy
 
 import torch
 
+from benchmarks.lib.model_shapes import llm_ffn_projection_shape
+
 
 def _torch_dtype(dtype: str):
     mapping = {
@@ -17,8 +19,8 @@ def _torch_dtype(dtype: str):
     return mapping[dtype]
 
 
-def _round_down(value: int, multiple: int) -> int:
-    return max(multiple, (value // multiple) * multiple)
+def resolve_shape(spec, model, seq_len: int):
+    return llm_ffn_projection_shape(spec, model, seq_len)
 
 
 def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
@@ -26,12 +28,7 @@ def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    shape = spec["shape"]
-    multiple = int(shape["multiple"])
-    hidden = int(model["q_heads"]) * int(model["head_dim"])
-    m = min(int(seq_len), int(shape["max_m"]))
-    k = _round_down(min(hidden, int(shape["max_k"])), multiple)
-    n = _round_down(min(hidden, int(shape["max_n"])), multiple)
+    m, k, n = resolve_shape(spec, model, seq_len)
     torch_type = _torch_dtype(dtype)
 
     a = torch.randn((m, k), device=device, dtype=torch_type)

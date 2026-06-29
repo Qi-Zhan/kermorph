@@ -14,9 +14,9 @@ SPEC = {
     },
     "shape": {
         "experts": 8,
-        "max_tokens": 2048,
-        "max_k": 512,
-        "max_n": 512,
+        "max_tokens": 128,
+        "max_k": 8192,
+        "max_n": 8192,
         "multiple": 32,
     },
 }

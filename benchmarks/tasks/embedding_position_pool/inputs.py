@@ -2,6 +2,8 @@ from copy import deepcopy
 
 import torch
 
+from benchmarks.lib.model_shapes import llm_embedding_pool_shape
+
 
 def _torch_dtype(dtype: str):
     mapping = {
@@ -17,22 +19,12 @@ def _torch_dtype(dtype: str):
     return mapping[dtype]
 
 
-def _round_down(value: int, multiple: int) -> int:
-    return max(multiple, (value // multiple) * multiple)
-
-
 def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
     torch.manual_seed(seed)
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    shape = spec["shape"]
-    multiple = int(shape["multiple"])
-    hidden = int(model["q_heads"]) * int(model["head_dim"])
-    batch = min(int(shape["max_batch"]), max(1, 16384 // int(seq_len)))
-    seq = min(int(shape["max_seq"]), int(seq_len))
-    dim = _round_down(min(hidden, int(shape["max_dim"])), multiple)
-    vocab = int(shape["vocab"])
+    batch, seq, dim, vocab = llm_embedding_pool_shape(spec, model, seq_len)
     torch_type = _torch_dtype(dtype)
 
     table = torch.randn((vocab, dim), device=device, dtype=torch_type)

@@ -13,9 +13,10 @@ SPEC = {
     },
     "shape": {
         "vocab": 32768,
+        "batch_tokens": 16384,
         "max_batch": 32,
-        "max_seq": 2048,
-        "max_dim": 512,
+        "max_seq": "seq_len",
+        "max_dim": 16384,
         "multiple": 16,
     },
 }

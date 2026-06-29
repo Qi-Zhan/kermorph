@@ -13,8 +13,8 @@ SPEC = {
         "affine": True,
     },
     "shape": {
-        "max_rows": 4096,
-        "max_hidden": 2048,
+        "max_rows": "seq_len",
+        "max_hidden": 16384,
         "multiple": 16,
     },
 }

@@ -3,15 +3,26 @@ models:
     q_heads: 32
     kv_heads: 32
     head_dim: 128
+    hidden_size: 4096
+    intermediate_size: 11008
+    mlp_tensor_parallel_size: 1
+    vocab_size: 32000
     attention: MHA
   qwen2_5_72b:
     q_heads: 64
     kv_heads: 8
     head_dim: 128
+    hidden_size: 8192
+    intermediate_size: 29568
+    mlp_tensor_parallel_size: 4
+    vocab_size: 152064
     attention: GQA
   llama3_1_405b:
     q_heads: 128
     kv_heads: 8
     head_dim: 128
+    hidden_size: 16384
+    intermediate_size: 53248
+    mlp_tensor_parallel_size: 8
+    vocab_size: 128256
     attention: GQA
-

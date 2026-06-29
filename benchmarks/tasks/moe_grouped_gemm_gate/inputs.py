@@ -2,6 +2,8 @@ from copy import deepcopy
 
 import torch
 
+from benchmarks.lib.model_shapes import llm_moe_projection_shape
+
 
 def _torch_dtype(dtype: str):
     mapping = {
@@ -17,28 +19,20 @@ def _torch_dtype(dtype: str):
     return mapping[dtype]
 
 
-def _round_down(value: int, multiple: int) -> int:
-    return max(multiple, (value // multiple) * multiple)
-
-
 def make_inputs(spec, model, seq_len: int, dtype: str, device: str, seed: int):
     torch.manual_seed(seed)
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    shape = spec["shape"]
-    multiple = int(shape["multiple"])
-    hidden = int(model["q_heads"]) * int(model["head_dim"])
-    tokens = min(int(seq_len), int(shape["max_tokens"]))
-    k = _round_down(min(hidden, int(shape["max_k"])), multiple)
-    n = _round_down(min(hidden, int(shape["max_n"])), multiple)
-    experts = int(shape["experts"])
+    tokens, k, n, experts = llm_moe_projection_shape(spec, model, seq_len)
     torch_type = _torch_dtype(dtype)
 
     x = torch.randn((tokens, k), device=device, dtype=torch_type)
     expert_weight = torch.randn((experts, k, n), device=device, dtype=torch_type)
     expert_bias = torch.randn((experts, n), device=device, dtype=torch_type) * 0.05
-    expert_ids = torch.randint(0, experts, (tokens,), device=device, dtype=torch.int64)
+    tokens_per_expert = (tokens + experts - 1) // experts
+    expert_ids = torch.arange(tokens, device=device, dtype=torch.int64) // tokens_per_expert
+    expert_ids = torch.clamp(expert_ids, max=experts - 1)
     gate = torch.sigmoid(torch.randn((tokens,), device=device, dtype=torch.float32))
 
     params = deepcopy(spec)

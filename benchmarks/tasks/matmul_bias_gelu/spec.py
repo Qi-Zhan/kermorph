@@ -12,9 +12,10 @@ SPEC = {
         "scale": 0.125,
     },
     "shape": {
-        "max_m": 2048,
-        "max_k": 1024,
-        "max_n": 1024,
+        "workload": "llm_ffn_projection_shard",
+        "max_m": "seq_len",
+        "max_k": 16384,
+        "max_n": 16384,
         "multiple": 32,
     },
 }
