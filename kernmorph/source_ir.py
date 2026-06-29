@@ -660,6 +660,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
     def __init__(self, patch: SynthesisPatch, entrypoint_name: str, function_name: str | None) -> None:
         self.entrypoint_name = entrypoint_name
         self.function_name = function_name
+        self.disable_interval_canonicalization = patch.metadata.get("ablation") == "no_interval_canonicalization"
         self.kernel_arguments: dict[str, list[KernelArgument]] = {}
         for argument in patch.kernel_arguments:
             self.kernel_arguments.setdefault(argument.kernel_name, []).append(argument)
@@ -922,7 +923,10 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             return None
         visited_body = self._visit_stmt_list(copy.deepcopy(stmt.body))
         visited_orelse = self._visit_stmt_list(copy.deepcopy(stmt.orelse))
-        ordered_intervals = self._canonical_loop_split_intervals(refinement, args[0], args[1], step)
+        if self.disable_interval_canonicalization:
+            ordered_intervals = self._ordered_loop_split_intervals(refinement)
+        else:
+            ordered_intervals = self._canonical_loop_split_intervals(refinement, args[0], args[1], step)
         if ordered_intervals is None:
             return None
         current_end: py_ast.expr | None = None

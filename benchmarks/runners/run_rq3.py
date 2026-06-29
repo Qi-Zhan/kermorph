@@ -24,20 +24,47 @@ from kernmorph.pipeline import collect_synthesis_inputs_for_task  # noqa: E402
 from kernmorph.synthesis import SynthesisConfig, synthesize_candidate_for_task  # noqa: E402
 
 
-ABLATIONS = (
-    "full",
-    "no_correspondence_priority",
-    "no_shape_rank_filter",
-    "no_composition",
-    "no_multi_use_rewrite",
-    "no_scale_recovery",
+DOMAIN_TASKS = (
+    "causal",
+    "prefix_lm",
+    "causal_blockwise_mask",
+    "share_question_mask",
+    "sliding_window",
+    "global_sliding_window",
+    "combo",
 )
+DOMAIN_ABLATIONS = (
+    "full",
+    "no_tile_domain_refinement",
+    "no_union_split",
+    "no_interval_canonicalization",
+)
+CAPABILITY_TASKS = (
+    "quant_gemm_per_channel",
+    "stencil_boundary_relu",
+    "relative_position",
+)
+CAPABILITY_ABLATIONS = (
+    "full",
+    "no_composition",
+    "no_scale_recovery",
+    "no_shape_rank_filter",
+)
+EXPERIMENTS = ("domain", "capability")
+ABLATIONS = tuple(dict.fromkeys((*DOMAIN_ABLATIONS, *CAPABILITY_ABLATIONS)))
 
 
-def run_one(task: str, ablation: str, max_candidates: int) -> dict[str, Any]:
+def run_one(
+    task: str,
+    ablation: str,
+    max_candidates: int,
+    experiment: str,
+    candidate_root: Path | None = None,
+) -> dict[str, Any]:
     start = time.perf_counter()
     task_dir = TASK_ROOT / task
     base = {
+        "experiment": experiment,
         "task": task,
         "ablation": ablation,
         "max_candidates": max_candidates,
@@ -80,6 +107,11 @@ def run_one(task: str, ablation: str, max_candidates: int) -> dict[str, Any]:
     if synthesis.candidate_source:
         patch = _accepted_patch(summary)
         record.update(_patch_quality(task_dir / "source.py", synthesis.candidate_source, patch))
+        if candidate_root is not None:
+            candidate_path = candidate_root / experiment / ablation / task / "candidate.py"
+            candidate_path.parent.mkdir(parents=True, exist_ok=True)
+            candidate_path.write_text(synthesis.candidate_source, encoding="utf-8")
+            record["candidate_path"] = str(candidate_path)
     return record
 
 
@@ -110,6 +142,8 @@ def _patch_quality(source_path: Path, candidate_source: str, patch: dict[str, An
     patch_splices = patch.get("splices") or []
     patch_helpers = patch.get("helper_functions") or []
     patch_args = patch.get("kernel_arguments") or []
+    patch_refinements = patch.get("loop_refinements") or []
+    loop_intervals = sum(len(refinement.get("intervals") or []) for refinement in patch_refinements)
     ast_helpers = _helper_count(source_text, candidate_source)
     ast_new_args = _new_generated_kernel_args(source_text, candidate_source)
     return {
@@ -119,6 +153,9 @@ def _patch_quality(source_path: Path, candidate_source: str, patch: dict[str, An
         "accepted_splices": len(patch_splices),
         "helpers": max(len(patch_helpers), ast_helpers),
         "new_args": max(len(patch_args), ast_new_args),
+        "loop_refinements": len(patch_refinements),
+        "loop_intervals": loop_intervals,
+        "split_loop_refinements": sum(1 for refinement in patch_refinements if len(refinement.get("intervals") or []) > 1),
     }
 
 
@@ -156,23 +193,43 @@ def _function_args(source: str, name: str) -> list[str] | None:
 
 
 def run_sweep(args) -> list[dict[str, Any]]:
-    tasks = resolve_items(args.tasks, list_tasks())
-    ablations = resolve_items(args.ablations, list(ABLATIONS))
+    experiments = _resolve_experiments(args.experiments)
     records: list[dict[str, Any]] = []
-    for task in tasks:
-        for ablation in ablations:
-            if args.case_timeout_seconds and args.case_timeout_seconds > 0:
-                record = _run_one_subprocess(args, task, ablation)
-            else:
-                record = run_one(task, ablation, args.max_candidates)
-            records.append(record)
-            write_record(record, args.output)
-            if record.get("status") != "available" and not args.continue_on_error:
-                return records
+    for experiment in experiments:
+        tasks = _resolve_tasks(args.tasks, experiment)
+        ablations = _resolve_ablations(args.ablations, experiment)
+        for task in tasks:
+            for ablation in ablations:
+                if args.case_timeout_seconds and args.case_timeout_seconds > 0:
+                    record = _run_one_subprocess(args, task, ablation, experiment)
+                else:
+                    record = run_one(task, ablation, args.max_candidates, experiment, args.candidate_root)
+                records.append(record)
+                write_record(record, args.output)
+                if record.get("status") != "available" and not args.continue_on_error:
+                    return records
     return records
 
 
-def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
+def _resolve_experiments(items: list[str]) -> list[str]:
+    if items == ["all"]:
+        return list(EXPERIMENTS)
+    return resolve_items(items, list(EXPERIMENTS))
+
+
+def _resolve_tasks(items: list[str], experiment: str) -> list[str]:
+    if items == ["rq3"]:
+        return list(DOMAIN_TASKS if experiment == "domain" else CAPABILITY_TASKS)
+    return resolve_items(items, list_tasks())
+
+
+def _resolve_ablations(items: list[str], experiment: str) -> list[str]:
+    if items == ["rq3"]:
+        return list(DOMAIN_ABLATIONS if experiment == "domain" else CAPABILITY_ABLATIONS)
+    return resolve_items(items, list(ABLATIONS))
+
+
+def _run_one_subprocess(args, task: str, ablation: str, experiment: str) -> dict[str, Any]:
     output_dir = Path(args.output).parent
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix="rq3_case_", suffix=".jsonl", dir=output_dir, delete=False) as handle:
@@ -180,6 +237,8 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
     command = [
         sys.executable,
         str(Path(__file__).resolve()),
+        "--experiments",
+        experiment,
         "--tasks",
         task,
         "--ablations",
@@ -192,6 +251,8 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
         "0",
         "--continue-on-error",
     ]
+    if args.candidate_root is not None:
+        command.extend(["--candidate-root", str(args.candidate_root)])
     start = time.perf_counter()
     process = subprocess.Popen(
         command,
@@ -224,6 +285,7 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
         return rows[-1]
     if timed_out:
         return {
+            "experiment": experiment,
             "task": task,
             "ablation": ablation,
             "max_candidates": args.max_candidates,
@@ -232,6 +294,7 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
             "reason": f"case timeout after {args.case_timeout_seconds:g}s",
         }
     return {
+        "experiment": experiment,
         "task": task,
         "ablation": ablation,
         "max_candidates": args.max_candidates,
@@ -243,6 +306,7 @@ def _run_one_subprocess(args, task: str, ablation: str) -> dict[str, Any]:
 
 def _markdown_table(records: list[dict[str, Any]]) -> str:
     columns = [
+        "experiment",
         "task",
         "ablation",
         "status",
@@ -256,6 +320,10 @@ def _markdown_table(records: list[dict[str, Any]]) -> str:
         "splice_sites",
         "helpers",
         "new_args",
+        "loop_refinements",
+        "loop_intervals",
+        "split_loop_refinements",
+        "candidate_path",
         "reason",
     ]
     rows = [columns, ["---"] * len(columns)]
@@ -287,11 +355,13 @@ def write_table(records: list[dict[str, Any]], output_path: str | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run RQ3 synthesis ablation and patch-quality experiments.")
-    parser.add_argument("--tasks", nargs="+", default=["all"])
-    parser.add_argument("--ablations", nargs="+", default=["all"])
+    parser.add_argument("--experiments", nargs="+", default=["all"], help="Experiment groups: all, domain, capability.")
+    parser.add_argument("--tasks", nargs="+", default=["rq3"], help="Task names, all, or rq3 for the curated RQ3 task set.")
+    parser.add_argument("--ablations", nargs="+", default=["rq3"], help="Ablation names, all, or rq3 for each experiment group.")
     parser.add_argument("--max-candidates", type=int, default=64)
     parser.add_argument("--output", default="results/rq3_synthesis.jsonl")
     parser.add_argument("--table-output", default=None)
+    parser.add_argument("--candidate-root", type=Path, default=None, help="Optional root for generated candidates by experiment/ablation/task.")
     parser.add_argument("--continue-on-error", action="store_true")
     parser.add_argument(
         "--case-timeout-seconds",

@@ -630,13 +630,14 @@ def enumerate_synthesis_patches(
             inputs,
             (_SelectedOption(group, group.options[0]),),
             strategy="delta_helper_compiler",
+            config=config,
         )
         signature = _patch_signature(patch)
         yielded_signatures.add(signature)
         yield patch
 
     if config.ablation != "no_composition":
-        for patch in _enumerate_composed_patches(inputs, groups):
+        for patch in _enumerate_composed_patches(inputs, groups, config):
             signature = _patch_signature(patch)
             if signature in yielded_signatures:
                 continue
@@ -649,6 +650,7 @@ def enumerate_synthesis_patches(
                 inputs,
                 (_SelectedOption(group, option),),
                 strategy="delta_helper_compiler",
+                config=config,
             )
             signature = _patch_signature(patch)
             if signature in yielded_signatures:
@@ -1024,6 +1026,7 @@ def _append_unique_option(options: list[_SpliceOption], option: _SpliceOption) -
 def _enumerate_composed_patches(
     inputs: SynthesisInputs,
     groups: list[_LoweringSpliceGroup],
+    config: SynthesisConfig,
 ) -> Iterable[SynthesisPatch]:
     usable_groups = [group for group in groups if group.options]
     if len(usable_groups) < 2:
@@ -1048,7 +1051,7 @@ def _enumerate_composed_patches(
         beam = _trim_composition_beam(next_beam)
 
     for selection in _trim_composition_beam([selection for selection in beam if len(selection) >= 2]):
-        patch = _patch_from_selection(inputs, selection, strategy="delta_helper_composer")
+        patch = _patch_from_selection(inputs, selection, strategy="delta_helper_composer", config=config)
         signature = _patch_signature(patch)
         if signature in yielded_signatures:
             continue
@@ -1148,6 +1151,7 @@ def _patch_from_selection(
     inputs: SynthesisInputs,
     selection: tuple[_SelectedOption, ...],
     strategy: str,
+    config: SynthesisConfig,
 ) -> SynthesisPatch:
     splices = tuple(splice for selected in selection for splice in selected.option.splices)
     helper_functions = tuple(
@@ -1163,7 +1167,7 @@ def _patch_from_selection(
         for splice in splices
         for argument in splice.cut.slot.kernel_arguments
     )
-    loop_refinements = _loop_refinements_for_selection(inputs, selection)
+    loop_refinements = _loop_refinements_for_selection(inputs, selection, config)
     if len(selection) == 1:
         group = selection[0].group
         metadata = {
@@ -1196,14 +1200,17 @@ def _patch_from_selection(
         helper_functions=helper_functions,
         kernel_arguments=kernel_arguments,
         loop_refinements=loop_refinements,
-        metadata=metadata,
+        metadata={**metadata, "ablation": config.ablation},
     )
 
 
 def _loop_refinements_for_selection(
     inputs: SynthesisInputs,
     selection: tuple[_SelectedOption, ...],
+    config: SynthesisConfig,
 ) -> tuple[LoopDomainRefinement, ...]:
+    if config.ablation == "no_tile_domain_refinement":
+        return ()
     refinements_by_loop: dict[SourceNodeId, LoopDomainRefinement] = {}
     for selected in selection:
         computation = selected.group.computation
@@ -1230,6 +1237,7 @@ def _loop_refinements_for_selection(
                     except UnsupportedTileDomainRefinementError:
                         continue
                     for refinement in inferred:
+                        refinement = _apply_loop_refinement_ablation(refinement, config)
                         existing = refinements_by_loop.get(refinement.loop_node_id)
                         refinements_by_loop[refinement.loop_node_id] = (
                             refinement
@@ -1237,6 +1245,22 @@ def _loop_refinements_for_selection(
                             else merge_loop_domain_refinements(existing, refinement)
                         )
     return tuple(refinements_by_loop.values())
+
+
+def _apply_loop_refinement_ablation(
+    refinement: LoopDomainRefinement,
+    config: SynthesisConfig,
+) -> LoopDomainRefinement:
+    if config.ablation == "no_union_split" and refinement.intervals:
+        return LoopDomainRefinement(
+            loop_node_id=refinement.loop_node_id,
+            new_lo=copy.deepcopy(refinement.new_lo),
+            new_hi=copy.deepcopy(refinement.new_hi),
+            new_step=copy.deepcopy(refinement.new_step),
+            intervals=(),
+            metadata={**refinement.metadata, "ablation": "no_union_split"},
+        )
+    return refinement
 
 
 def _splice_scope_node_ids(splice: DeltaSplice) -> tuple[SourceNodeId, ...]:
