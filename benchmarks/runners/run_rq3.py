@@ -50,8 +50,35 @@ CAPABILITY_ABLATIONS = (
     "no_scale_recovery",
     "no_shape_rank_filter",
 )
-EXPERIMENTS = ("domain", "capability")
-ABLATIONS = tuple(dict.fromkeys((*DOMAIN_ABLATIONS, *CAPABILITY_ABLATIONS)))
+SYNTHESIS_TASKS = (
+    "causal",
+    "prefix_lm",
+    "causal_blockwise_mask",
+    "share_question_mask",
+    "sliding_window",
+    "global_sliding_window",
+    "combo",
+    "softcap",
+    "relative_position",
+    "relu_attention",
+    "sigmoid_attention",
+    "matmul_bias_gelu",
+    "quant_gemm_per_channel",
+    "rmsnorm_residual_affine",
+    "softmax_masked_log",
+    "stencil_boundary_relu",
+    "embedding_position_pool",
+    "moe_grouped_gemm_gate",
+)
+SYNTHESIS_ABLATIONS = (
+    "full",
+    "insertion_only",
+    "no_affine_index_binding",
+    "no_external_dependency_binding",
+    "no_composition",
+)
+EXPERIMENTS = ("domain", "capability", "synthesis")
+ABLATIONS = tuple(dict.fromkeys((*DOMAIN_ABLATIONS, *CAPABILITY_ABLATIONS, *SYNTHESIS_ABLATIONS)))
 
 
 def run_one(
@@ -219,13 +246,21 @@ def _resolve_experiments(items: list[str]) -> list[str]:
 
 def _resolve_tasks(items: list[str], experiment: str) -> list[str]:
     if items == ["rq3"]:
-        return list(DOMAIN_TASKS if experiment == "domain" else CAPABILITY_TASKS)
+        if experiment == "domain":
+            return list(DOMAIN_TASKS)
+        if experiment == "capability":
+            return list(CAPABILITY_TASKS)
+        return list(SYNTHESIS_TASKS)
     return resolve_items(items, list_tasks())
 
 
 def _resolve_ablations(items: list[str], experiment: str) -> list[str]:
     if items == ["rq3"]:
-        return list(DOMAIN_ABLATIONS if experiment == "domain" else CAPABILITY_ABLATIONS)
+        if experiment == "domain":
+            return list(DOMAIN_ABLATIONS)
+        if experiment == "capability":
+            return list(CAPABILITY_ABLATIONS)
+        return list(SYNTHESIS_ABLATIONS)
     return resolve_items(items, list(ABLATIONS))
 
 
@@ -355,7 +390,7 @@ def write_table(records: list[dict[str, Any]], output_path: str | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run RQ3 synthesis ablation and patch-quality experiments.")
-    parser.add_argument("--experiments", nargs="+", default=["all"], help="Experiment groups: all, domain, capability.")
+    parser.add_argument("--experiments", nargs="+", default=["all"], help="Experiment groups: all, domain, capability, synthesis.")
     parser.add_argument("--tasks", nargs="+", default=["rq3"], help="Task names, all, or rq3 for the curated RQ3 task set.")
     parser.add_argument("--ablations", nargs="+", default=["rq3"], help="Ablation names, all, or rq3 for each experiment group.")
     parser.add_argument("--max-candidates", type=int, default=64)
