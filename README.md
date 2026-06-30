@@ -1,26 +1,11 @@
 # KernMorph Artifact
 
-This repository contains the KernMorph prototype and the benchmark harness used
-to evaluate generated Triton kernels against PyTorch, torch.compile,
-FlexAttention, and LLM Edit baselines.
-
-## Layout
-
-```text
-benchmarks/tasks/              task-local source.py, references, inputs, metrics
-benchmarks/configs/            paper model and shape sweeps
-benchmarks/runners/            benchmark and summary CLIs
-baselines/kernmorph/candidates generated KernMorph kernels
-baselines/vanilla_llm/         stored LLM candidates and prompts
-kernmorph/                     KernMorph implementation
-```
-
-Task source provenance is recorded in `benchmarks/tasks/PROVENANCE.md`.
+KernMorph synthesizes Triton kernel variants from high-level semantic edits and
+evaluates them against PyTorch, torch.compile, FlexAttention, and LLM Edit.
 
 ## Environment
 
-The artifact uses `uv`. The locked environment expects Python 3.11, PyTorch
-2.8.0, and Triton 3.4.0.
+Use a Linux machine with an NVIDIA GPU and CUDA-capable PyTorch.
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -28,39 +13,15 @@ export PATH="$HOME/.local/bin:$PATH"
 uv sync --frozen
 uv run python - <<'PY'
 import torch, triton
-print(torch.__version__, triton.__version__, torch.cuda.is_available())
+print("torch", torch.__version__)
+print("triton", triton.__version__)
+print("cuda", torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else "")
 PY
 ```
 
-## Generate KernMorph Candidates
+## Quick Check
 
-Generate one task:
-
-```bash
-uv run python -m kernmorph.cli --task causal
-```
-
-Generate all tasks:
-
-```bash
-for task in $(uv run python - <<'PY'
-from benchmarks.lib.config import list_tasks
-print(" ".join(list_tasks()))
-PY
-); do
-  uv run python -m kernmorph.cli --task "$task" || true
-done
-```
-
-Successful generation prints `output <candidate-path>`. Failed or unsupported
-tasks do not write placeholders; the benchmark records them as `missing`.
-
-## Run Evaluation
-
-The main experiment uses fp16 and sequence lengths `1024, 2048, 4096` from
-`benchmarks/configs/paper_shapes.yaml`.
-
-Single smoke test:
+Run one small correctness-and-timing smoke test.
 
 ```bash
 uv run python benchmarks/runners/run.py \
@@ -73,10 +34,13 @@ uv run python benchmarks/runners/run.py \
   --best-of-k 10 \
   --baseline-timeout-seconds 60 \
   --continue-on-error \
-  --output results/smoke.jsonl
+  --output results/smoke.jsonl \
+  --table-output results/smoke.md
 ```
 
-Full sweep:
+## Reproduce RQ1 and RQ2
+
+Run the full attention and non-attention performance sweep.
 
 ```bash
 uv run python benchmarks/runners/run.py \
@@ -88,16 +52,13 @@ uv run python benchmarks/runners/run.py \
   --dtype fp16 \
   --best-of-k 10 \
   --baseline-timeout-seconds 60 \
+  --benchmark-speed-only \
   --continue-on-error \
   --output results/full.jsonl \
   --table-output results/full.md
 ```
 
-`--baseline-timeout-seconds` runs each baseline/configuration in a subprocess.
-Timeouts are written as JSON records with `failure_kind="timeout"` instead of
-leaving missing rows.
-
-## Summarize Results
+Summarize the JSONL output.
 
 ```bash
 uv run python benchmarks/runners/summarize_baselines.py \
@@ -106,29 +67,39 @@ uv run python benchmarks/runners/summarize_baselines.py \
   --json-output results/summary.json
 ```
 
-Each JSONL record contains raw `latency_ms` for successful rows. Failed rows
-contain `status`, `failure_kind`, and `reason`. The runner intentionally does
-not compute speedups or FLOP rates; downstream analysis should derive any
-normalized metric from latency.
+## Reproduce RQ3
 
-Common `failure_kind` values:
+Run the synthesis ablation and patch-quality experiments.
 
-```text
-none         successful run
-unsupported baseline does not apply to this task
-missing     candidate file is absent
-oom         CUDA out of memory
-timeout     baseline exceeded the configured timeout
-runtime     compiler/runtime failure
-numerical   correctness failure
+```bash
+uv run python benchmarks/runners/run_rq3.py \
+  --experiments all \
+  --tasks rq3 \
+  --ablations rq3 \
+  --max-candidates 64 \
+  --case-timeout-seconds 60 \
+  --continue-on-error \
+  --output results/rq3.jsonl \
+  --table-output results/rq3.md
 ```
 
-## Notes
+## Regenerate KernMorph Candidates
 
-- LLM Edit is file-based during evaluation. The runner loads stored
-  candidates under `baselines/vanilla_llm/candidates/<provider>/<task>/` and
-  selects the fastest correct sample up to `--best-of-k`.
-- FlexAttention is only defined for supported softmax-attention variants.
-- The benchmark compares correctness against each task's `reference.py`.
-- Generated candidates are ordinary Python files exposing
-  `generated_kernel(*task_inputs)`.
+The repository already contains generated candidates under
+`baselines/kernmorph/candidates/`. To regenerate them:
+
+```bash
+for task in $(uv run python - <<'PY'
+from benchmarks.lib.config import list_tasks
+print(" ".join(list_tasks()))
+PY
+); do
+  uv run python -m kernmorph.cli --task "$task" --force || true
+done
+```
+
+## Outputs
+
+Benchmark records are written as JSONL. Successful rows have
+`status="ok"` and `latency_ms`; failures record `failure_kind` such as
+`unsupported`, `missing`, `oom`, `timeout`, `runtime`, or `numerical`.

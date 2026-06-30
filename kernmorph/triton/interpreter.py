@@ -195,7 +195,7 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
     exponent = ((input_bin >> input_dtype.fp_mantissa_width) & ((1 << input_exponent_width) - 1)).astype(np.int32)
     subnormal_index = exponent == 0
     if np.any(subnormal_index):
-        # Credit to Phil: phil@openai.com
+        # Normalize subnormal values before converting to the output float format.
         # subnormal repr: ((-1.0)**sign) * (2.0**(1 - exp_bias)) * (2^(m0) + 2^(m1) + ... + 2^(mn))
         # where m0, m1, ..., mn are the 1-bit of the mantissa
         # convert it to normal repr: ((-1.0)**sign) * (2.0**(1 + m0 - exp_bias)) * (1 + 2^(m1 - m0) + ... + 2^(mn - m0))
