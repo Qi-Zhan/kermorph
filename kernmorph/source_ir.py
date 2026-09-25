@@ -387,12 +387,23 @@ def render_candidate_source(
     entrypoint_name: str = "run_kernmorph_source",
 ) -> str:
     """Apply semantic delta splices and render candidate source."""
+    patched = apply_patch_ast(source_program, patch, function_name, entrypoint_name)
+    return py_ast.unparse(patched) + "\n"
+
+
+def apply_patch_ast(
+    source_program: SourceProgram,
+    patch: SynthesisPatch,
+    function_name: str | None = None,
+    entrypoint_name: str = "run_kernmorph_source",
+) -> py_ast.Module:
+    """Apply patch IR while retaining source identities for legality proofs."""
     module_ast = copy.deepcopy(source_program.ast)
     applier = _SpliceRenderer(patch, entrypoint_name=entrypoint_name, function_name=function_name)
     patched = applier.visit(module_ast)
     _insert_helper_functions(patched, patch.helper_functions)
     py_ast.fix_missing_locations(patched)
-    return py_ast.unparse(patched) + "\n"
+    return patched
 
 
 def render_candidate_artifact_source(

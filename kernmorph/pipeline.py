@@ -26,7 +26,7 @@ from kernmorph.io import METHOD_INPUT_FILES, NON_INPUT_FILES, read_method_inputs
 from kernmorph.scalars import ScalarEnvironment, build_scalar_environment
 from kernmorph.source_ir import SourceNodeInfo, SourceProgram
 from kernmorph.source_runtime import SourceRuntimeCaptureResult, capture_source_triton_values_for_task
-from kernmorph.synthesis import UnsupportedSynthesisError, SynthesisInputs, summarize_source, synthesize_candidate_for_task
+from kernmorph.synthesis import UnsupportedSynthesisError, SynthesisConfig, SynthesisInputs, summarize_source, synthesize_candidate_for_task
 
 
 _PIPELINE_WITNESS_MODEL = {
@@ -63,6 +63,7 @@ class KernMorph:
         output_dir: Path,
         function_name: str = "generated_kernel",
         force: bool = False,
+        synthesis_config: SynthesisConfig | None = None,
     ) -> dict:
         """Run the evidence pipeline and write the current candidate artifact."""
         task_dir = Path(task_dir).resolve()
@@ -74,7 +75,9 @@ class KernMorph:
 
         pipeline, synthesis_inputs = self._collect_pipeline_state(task_dir)
         try:
-            synthesis = synthesize_candidate_for_task(synthesis_inputs, function_name=function_name)
+            synthesis = synthesize_candidate_for_task(
+                synthesis_inputs, function_name=function_name, config=synthesis_config
+            )
         except UnsupportedSynthesisError as exc:
             pipeline["synthesis"] = {"status": "unsupported", "reason": str(exc)}
             raise SynthesisUnavailableError(f"synthesis unsupported: {exc}", pipeline) from exc

@@ -11,6 +11,7 @@ from pathlib import Path
 from benchmarks.lib.baselines import baseline_candidate_root, baseline_generation_result_root
 from benchmarks.lib.config import TASK_ROOT
 from kernmorph.pipeline import KernMorph, SynthesisUnavailableError
+from kernmorph.synthesis import SynthesisConfig
 from kernmorph.tasks import resolve_task_dir
 
 
@@ -30,6 +31,11 @@ def generate(args) -> int:
             output_dir=args.output_dir,
             function_name=args.function_name,
             force=args.force,
+            synthesis_config=SynthesisConfig(
+                assume_finite_math=getattr(
+                    args, "assume_finite_math", SynthesisConfig().assume_finite_math
+                )
+            ),
         )
     except FileExistsError as exc:
         _write_json_output(json_output, {"status": "error", "reason": str(exc)})
@@ -73,6 +79,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--function-name", default="generated_kernel")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument(
+        "--assume-finite-math", action=argparse.BooleanOptionalAction,
+        default=SynthesisConfig().assume_finite_math,
+        help=("Enable zero-contribution loop elision (default: enabled); "
+              "requires finite operands/intermediates and unobservable signed zero. "
+              "Use --no-assume-finite-math to disable this analysis only."),
+    )
     parser.add_argument(
         "--summary-only",
         action="store_true",

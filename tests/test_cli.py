@@ -5,7 +5,39 @@ from kernmorph.cli import build_parser, generate
 from kernmorph.synthesis import CandidateSynthesis
 
 
-def _fake_synthesize_candidate_for_task(inputs, function_name="generated_kernel"):
+def test_finite_math_flag_reaches_generation_config(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_generate(self, **kwargs):
+        seen.update(kwargs)
+        return {"candidate_path": str(tmp_path / "candidate.py"), "pipeline": {}}
+
+    monkeypatch.setattr(pipeline.KernMorph, "generate", fake_generate)
+    for flags, enabled in [
+        ([], True),
+        (["--assume-finite-math"], True),
+        (["--no-assume-finite-math"], False),
+    ]:
+        options = ["--task", "combo", "--output-dir", str(tmp_path), *flags]
+        assert generate(build_parser().parse_args(options)) == 0
+        assert seen["synthesis_config"].assume_finite_math is enabled
+
+
+def test_generation_namespace_without_new_flag_uses_default(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_generate(self, **kwargs):
+        seen.update(kwargs)
+        return {"candidate_path": str(tmp_path / "candidate.py"), "pipeline": {}}
+
+    monkeypatch.setattr(pipeline.KernMorph, "generate", fake_generate)
+    args = build_parser().parse_args(["--task", "combo", "--output-dir", str(tmp_path)])
+    del args.assume_finite_math
+    assert generate(args) == 0
+    assert seen["synthesis_config"].assume_finite_math is True
+
+
+def _fake_synthesize_candidate_for_task(inputs, function_name="generated_kernel", config=None):
     candidate_source = f"""
 def {function_name}(*task_inputs):
     return task_inputs[0]

@@ -29,6 +29,8 @@ from kernmorph.delta_semantics import (
     compile_loop_body_delta,
 )
 from kernmorph.correspondence import ExecutionCorrespondence
+from kernmorph.contribution_domain import nonzero_support
+from kernmorph.loop_neutrality import prove_zero_loop_continuation
 from kernmorph.inductor_bridge import InductorExpr, InductorInputBuffer, InductorLoopBody, InductorProgram
 from kernmorph.scalars import ScalarEnvironment
 from kernmorph.source_ir import (
@@ -42,6 +44,7 @@ from kernmorph.source_ir import (
     SourceValueHole,
     SourceValueSlot,
     SynthesisPatch,
+    apply_patch_ast,
     NoPublicArtifactEntrypointError,
     UnsupportedArtifactEntrypointError,
     get_source_expr_id,
@@ -165,6 +168,9 @@ class SynthesisConfig:
     max_candidates: int = 64
     ablation: str = "full"
     collect_stats: bool = False
+    # Default algebraic contract, never inferred from finite witness samples.
+    # False disables only the new zero-contribution analysis.
+    assume_finite_math: bool = True
 
 
 @dataclass
@@ -1231,11 +1237,15 @@ def _loop_refinements_for_selection(
     if config.ablation == "no_tile_domain_refinement":
         return ()
     refinements_by_loop: dict[SourceNodeId, LoopDomainRefinement] = {}
+    zero_candidates: list[tuple[_SelectedOption, DeltaExpr]] = []
     for selected in selection:
         computation = selected.group.computation
         if computation is None:
             continue
         pass_predicates = tuple(_delta_domain_pass_predicates(computation.value))
+        support = nonzero_support(computation.value, finite_math=config.assume_finite_math)
+        if isinstance(support, DeltaExpr):
+            zero_candidates.append((selected, support))
         if not pass_predicates:
             continue
         for splice in selected.option.splices:
@@ -1261,6 +1271,69 @@ def _loop_refinements_for_selection(
                         refinements_by_loop[refinement.loop_node_id] = (
                             refinement
                             if existing is None
+                            else merge_loop_domain_refinements(existing, refinement)
+                        )
+    if zero_candidates:
+        splices = tuple(s for selected in selection for s in selected.option.splices)
+        # Analyze the selected source patch, including removed state updates.
+        # Source IDs survive; no generated candidate text is an input.
+        patch = SynthesisPatch(
+            splices=splices,
+            helper_functions=tuple(_unique_helper_functions(
+                h for selected in selection for h in selected.group.helper_functions
+            )),
+            kernel_arguments=_merge_kernel_arguments(
+                a for s in splices for a in s.cut.slot.kernel_arguments
+            ),
+        )
+        patched = apply_patch_ast(inputs.source_program, patch)
+        for selected, support in zero_candidates:
+            for splice in selected.option.splices:
+                helper = splice.metadata.get("helper")
+                if not helper or not _splice_uses_helper(splice):
+                    continue
+                try:
+                    predicate = _delta_expr_to_ast(support, splice.bindings)
+                except UnsupportedSynthesisError:
+                    continue
+                seen_loops: set[SourceNodeId] = set()
+                for scope_id in _splice_scope_node_ids(splice):
+                    try:
+                        inferred = infer_loop_domain_refinements(
+                            inputs.source_program, scope_id, predicate,
+                            extra_scope_names={a.arg_name for a in splice.cut.slot.kernel_arguments},
+                        )
+                    except UnsupportedTileDomainRefinementError:
+                        continue
+                    for refinement in inferred:
+                        if refinement.loop_node_id in seen_loops:
+                            continue
+                        proof = prove_zero_loop_continuation(
+                            patched, refinement.loop_node_id, helper
+                        )
+                        if proof is None:
+                            continue
+                        # A dead address cursor may change at the backedge, but
+                        # suffix elision never changes addresses of retained
+                        # iterations. Moving/splitting its start requires a
+                        # separate cursor-rebasing proof, not just neutrality.
+                        if proof.address_cursors and (
+                            refinement.new_lo is not None
+                            or refinement.new_step is not None
+                            or any(interval.lo is not None for interval in refinement.intervals)
+                        ):
+                            continue
+                        seen_loops.add(refinement.loop_node_id)
+                        refinement = _apply_loop_refinement_ablation(refinement, config)
+                        refinement.metadata.update(
+                            contribution_contract="finite_arithmetic_ignore_signed_zero",
+                            contribution_helper=helper,
+                            neutral_state=list(proof.state),
+                            address_cursors=list(proof.address_cursors),
+                        )
+                        existing = refinements_by_loop.get(refinement.loop_node_id)
+                        refinements_by_loop[refinement.loop_node_id] = (
+                            refinement if existing is None
                             else merge_loop_domain_refinements(existing, refinement)
                         )
     return tuple(refinements_by_loop.values())
