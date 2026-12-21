@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 
@@ -51,6 +51,9 @@ class FxDag:
     out_edges: dict[str, list[DagEdge]]
     # Transitive closure used by anchor matching to preserve ordering constraints.
     reachable: dict[str, set[str]]
+    # Exported guards remain executable in the original graph, but are not
+    # numeric-computation anchors or mutation targets.
+    metadata_constraints: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     @classmethod
     def from_graph_module(cls, graph_module: Any) -> "FxDag":
@@ -58,7 +61,17 @@ class FxDag:
         nodes: dict[str, DagNode] = {}
         edges: list[DagEdge] = []
 
-        fx_nodes = list(graph_module.graph.nodes)
+        all_nodes = list(graph_module.graph.nodes)
+        guards = [node for node in all_nodes
+                  if node.op == "call_function"
+                  and _target_name(node.target) == "aten::_assert_tensor_metadata"
+                  and not node.users]
+        guard_set = set(guards)
+        constraints = tuple({"name": node.name, "op": _target_name(node.target),
+                             "inputs": [(parent.name, role) for parent, role in _iter_node_inputs(node)],
+                             "arguments": repr(node.args), "keywords": repr(node.kwargs)}
+                            for node in guards)
+        fx_nodes = [node for node in all_nodes if node not in guard_set]
         placeholder_index = 0
         for topo_index, node in enumerate(fx_nodes):
             label = _node_label(node, graph_module, placeholder_index)
@@ -73,7 +86,7 @@ class FxDag:
                 topo_index=topo_index,
                 args=tuple(node.args),
                 kwargs=dict(node.kwargs),
-                num_users=len(node.users),
+                num_users=sum(user not in guard_set for user in node.users),
                 tensor_meta=node.meta.get("tensor_meta"),
             )
 
@@ -92,6 +105,7 @@ class FxDag:
             in_edges=dict(in_edges),
             out_edges=dict(out_edges),
             reachable=_compute_reachable(nodes, out_edges),
+            metadata_constraints=constraints,
         )
 
     def predecessors(self, node: str) -> list[str]:
@@ -178,6 +192,8 @@ class OverlayGraph:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "metadata_constraints": {"source": list(self.source.metadata_constraints),
+                                     "target": list(self.target.metadata_constraints)},
             "nodes": [
                 {
                     "id": node.id,

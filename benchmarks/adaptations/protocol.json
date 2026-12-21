@@ -1,0 +1,319 @@
+{
+  "schema": 1,
+  "selection_policy": "Cases selected for documented model/library motivations; report all observed outcomes without filtering by success.",
+  "search": {
+    "max_candidates": 64,
+    "ablation": "full",
+    "wall_timeout_seconds": 1200
+  },
+  "heldout": {
+    "seeds": [
+      101,
+      202,
+      303
+    ],
+    "first_candidate_only": true,
+    "no_feedback_to_search": true,
+    "finite_inputs_only": true
+  },
+  "cases": {
+    "layernorm_to_rmsnorm": {
+      "source": "LayerNorm over the last dimension, followed by weight and bias",
+      "target": "RMSNorm over the last dimension, retaining the same weight and bias",
+      "witness": [
+        4,
+        64
+      ],
+      "native_acceptance": [
+        8,
+        128
+      ],
+      "heldout_shapes": [
+        [
+          17,
+          63
+        ],
+        [
+          32,
+          256
+        ],
+        [
+          8,
+          768
+        ],
+        [
+          16,
+          4096
+        ],
+        [
+          4,
+          8192
+        ]
+      ],
+      "heldout_dtypes": [
+        "fp16",
+        "fp32"
+      ],
+      "patterns": [
+        "gaussian",
+        "constant_rows",
+        "offset_low_variance",
+        "alternating"
+      ],
+      "tolerances": {
+        "fp16": {
+          "atol": 0.004,
+          "rtol": 0.004
+        },
+        "fp32": {
+          "atol": 0.0002,
+          "rtol": 0.0002
+        }
+      },
+      "source_family": "Triton v3.4.0 LayerNorm forward tutorial",
+      "motivation": "https://arxiv.org/abs/1910.07467",
+      "scope": "Forward output only; backward and auxiliary mean/rstd semantics are not targets.",
+      "heldout_count": 120,
+      "source_sha256": "0cbc3f69fd996bff340efbe269a2b7e666a3ec8b138f545942c922d541f0493f",
+      "target_sha256": "decb99d9c29ab8477f2226f4801633b9c80f5ace8658455ecfab61c26f6fd2f8",
+      "upstream": {
+        "commit": "c817b9b63d40ead1ed023b7663f5ea14f676f4bc",
+        "tag": "v3.4.0"
+      }
+    },
+    "gelu_to_packed_swiglu": {
+      "source": "GELU(Z), Z has shape (T,2D), output (T,2D)",
+      "target": "SiLU(Z[:,:D])*Z[:,D:], output (T,D)",
+      "witness": [
+        4,
+        64
+      ],
+      "native_acceptance": [
+        8,
+        128
+      ],
+      "heldout_shapes": [
+        [
+          1,
+          63
+        ],
+        [
+          17,
+          128
+        ],
+        [
+          32,
+          768
+        ],
+        [
+          16,
+          4096
+        ],
+        [
+          4,
+          8192
+        ]
+      ],
+      "heldout_dtypes": [
+        "fp16",
+        "fp32"
+      ],
+      "patterns": [
+        "gaussian",
+        "gate_zero",
+        "value_zero",
+        "opposite_sign"
+      ],
+      "tolerances": {
+        "fp16": {
+          "atol": 0.004,
+          "rtol": 0.004
+        },
+        "fp32": {
+          "atol": 0.0002,
+          "rtol": 0.0002
+        }
+      },
+      "source_family": "DeepSpeed Triton GELU",
+      "motivation": "https://arxiv.org/abs/2002.05202",
+      "scope": "Packed activation stage only; input projections are not synthesized.",
+      "heldout_count": 120,
+      "source_sha256": "80becfc64fd037412dd5fe840f5d874bd5de974eba462d921e51d5d369167bf9",
+      "target_sha256": "c8f575339bcd246c1e7a3457960a6be289728de486d957295ceb7588a05d12aa",
+      "upstream": {
+        "commit": "e8ed7419ed40306100f0454bf85c6f4cc4d55f34"
+      }
+    },
+    "perchannel_to_groupwise_gemm": {
+      "source": "C[m,n]=scales[0,n]*sum_k A[m,k]*Q[k,n]",
+      "target": "C[m,n]=sum_k A[m,k]*Q[k,n]*scales[k//group_size,n]",
+      "witness": [
+        32,
+        128,
+        64,
+        32
+      ],
+      "native_acceptance": [
+        64,
+        256,
+        128,
+        64
+      ],
+      "heldout_shapes": [
+        [
+          33,
+          256,
+          63,
+          32
+        ],
+        [
+          64,
+          384,
+          128,
+          64
+        ],
+        [
+          128,
+          1024,
+          256,
+          128
+        ],
+        [
+          32,
+          512,
+          257,
+          32
+        ],
+        [
+          16,
+          4096,
+          512,
+          128
+        ]
+      ],
+      "heldout_dtypes": [
+        "fp16",
+        "fp32"
+      ],
+      "patterns": [
+        "gaussian",
+        "channel_uniform",
+        "alternating_groups",
+        "zero_a"
+      ],
+      "tolerances": {
+        "fp16": {
+          "atol": 0.02,
+          "rtol": 0.02
+        },
+        "fp32": {
+          "atol": 0.002,
+          "rtol": 0.002
+        }
+      },
+      "source_family": "Existing w8a16 per-channel GEMM",
+      "motivation": "https://github.com/pytorch/ao/blob/main/torchao/quantization/utils.py",
+      "scope": "Symmetric INT8 weights, unchanged bit width. Both source and target accept a scale table; source consumes its first row as the old channel scales. No host-side dequantization.",
+      "heldout_count": 120,
+      "source_sha256": "8756bc2073956e3c12119f4ac6f82f925d76451323258e6ac11128d96e6b1250",
+      "target_sha256": "9beb5d5958c526bc80584a9180f536a247a5bdc1f0973d20c1444025579b302c",
+      "upstream": {
+        "commit": "e33eff6933293dff984642847b92d9bd2b78da3a",
+        "original_source_sha256": "37edc46479a452fd7c65ca48aefebed19a5cd886a24a4e08a9b9825d30b43f94"
+      }
+    },
+    "attention_qknorm": {
+      "id": 2,
+      "source_task": "causal",
+      "source": "softmax(Q @ K.T / sqrt(D)) @ V; dense, no mask",
+      "target": "softmax(tau * normalize_l2(Q) @ normalize_l2(K).T) @ V",
+      "witness": [
+        1,
+        2,
+        2,
+        64,
+        32
+      ],
+      "native_acceptance": [
+        1,
+        4,
+        4,
+        128,
+        64
+      ],
+      "heldout_shapes": [
+        [
+          1,
+          2,
+          2,
+          128,
+          32
+        ],
+        [
+          1,
+          4,
+          4,
+          256,
+          64
+        ],
+        [
+          1,
+          8,
+          2,
+          128,
+          64
+        ],
+        [
+          1,
+          8,
+          2,
+          512,
+          128
+        ]
+      ],
+      "heldout_dtypes": [
+        "fp16"
+      ],
+      "patterns": [
+        "gaussian",
+        "zero_qk",
+        "heterogeneous_scale",
+        "sparse_rows"
+      ],
+      "parameters": {
+        "tau": 2.0,
+        "eps": 1e-06
+      },
+      "tolerances": {
+        "fp16": {
+          "atol": 0.03,
+          "rtol": 0.03
+        },
+        "fp32": {
+          "atol": 0.0005,
+          "rtol": 0.0005
+        }
+      },
+      "source_native_entrypoint": "attention(q, k, v, D**-0.5, False)",
+      "source_dtype_note": "Existing source wrapper/forward uses FP16 internally; final contract is FP16.",
+      "source_files": {
+        "source.py": "47019b6352f3a7256a06220208d51b0bd0771667a867874488382d3f78e567db",
+        "source_reference.py": "513180d78dc193d93688d644f17ade717a762b2cda224281b158bd290d5889f8"
+      },
+      "source_adapted_sha256": "47019b6352f3a7256a06220208d51b0bd0771667a867874488382d3f78e567db",
+      "heldout_count": 48,
+      "source_family": "Existing dense FlashAttention-style source",
+      "motivation": "https://aclanthology.org/2020.findings-emnlp.379/"
+    }
+  },
+  "execution_order": [
+    "layernorm_to_rmsnorm",
+    "gelu_to_packed_swiglu",
+    "perchannel_to_groupwise_gemm",
+    "attention_qknorm"
+  ],
+  "source_preflight": "Native source vs source specification; independent target oracles; unchanged-source negative control. Packed SwiGLU also checks a same-shape cropped-GELU negative control.",
+  "success": "An unedited first native-accepted artifact passes every declared independent check with matching shape/dtype, finite outputs, and per-element tolerance.",
+  "failure_policy": "Report earliest observed failure, setup problems separately, timeouts as budget-inconclusive. Do not claim theoretical impossibility.",
+  "performance_policy": "Only benchmark a heldout-passing artifact. Retain all 7 paired alternating batches of 10 warmups and 50 CUDA-event calls per method; reference comparison is descriptive, not an expert-target baseline."
+}

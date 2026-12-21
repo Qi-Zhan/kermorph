@@ -230,6 +230,7 @@ def collect_pipeline_evidence_for_task(task_dir: Path) -> PipelineEvidence:
         correspondence=correspondence,
         delta_lowerings=lowerings,
         scalar_env=scalar_env,
+        semantic_delta_present=any(e.membership != "both" for e in overlay.edges),
     )
     return PipelineEvidence(
         task_dir=task_dir,
@@ -338,6 +339,9 @@ def _lower_delta_region(
     compile_device = torch.device("cuda") if torch.cuda.is_available() else None
     subgraph = build_delta_subgraph(target_graph_module, region, compile_device=compile_device)
     placeholder_inputs = _placeholder_inputs(subgraph, target_fx_values, compile_device)
+
+    if region.kind == "bypass":
+        return DeltaLowering(region=region, subgraph=subgraph, placeholder_inputs=placeholder_inputs, status="available")
 
     try:
         view_loop_body = lower_view_subgraph_to_loop_body(subgraph)
@@ -567,4 +571,6 @@ def _overlay_summary(overlay: OverlayGraph) -> dict:
         "nodes": node_counts,
         "edges": edge_counts,
         "matches": len(overlay.matches),
+        "metadata_constraints": {"source": list(overlay.source.metadata_constraints),
+                                 "target": list(overlay.target.metadata_constraints)},
     }

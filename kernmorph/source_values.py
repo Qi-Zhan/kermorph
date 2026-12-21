@@ -1302,6 +1302,10 @@ def _replaceable_call_children(call: py_ast.Call) -> Iterable[py_ast.expr]:
         yield from _call_positional_args(call, 0)
         yield from _call_keyword_values(call, {"mask", "other"})
         return
+    if call_name == "tl.where":
+        # Values are editable independently of the enclosing predicate.
+        yield from _call_positional_args(call, 1, 2)
+        return
     if call_name == "tl.dot":
         yield from _call_positional_args(call, 0, 1)
         return

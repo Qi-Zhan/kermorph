@@ -681,6 +681,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 raise ValueError(f"duplicate loop refinement for {refinement.loop_node_id}")
             self.loop_refinements[refinement.loop_node_id] = refinement
         self.loop_lower_bound_aliases: set[SourceNodeId] = set()
+        self.global_names: set[str] = set()
         self.scope_stack: list[set[str]] = []
         self.function_stack: list[str] = []
         self.triton_function_names: set[str] = set()
@@ -715,6 +716,10 @@ class _SpliceRenderer(py_ast.NodeTransformer):
             for name, function in _top_level_functions(node).items()
             if _is_triton_jit_function(function)
         }
+        self.global_names = _assigned_names_in_statements(node.body)
+        for statement in node.body:
+            if isinstance(statement, (py_ast.Import, py_ast.ImportFrom)):
+                self.global_names.update(alias.asname or alias.name.split(".")[0] for alias in statement.names)
         self.call_keyword_insert_index = _call_keyword_insert_indexes(node)
         self._prepare_function_argument_forwarding(node)
         node.body = self._visit_stmt_list(node.body)
@@ -770,7 +775,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         if kernel_name is None or kernel_name not in self.kernel_arguments:
             return node
         existing = {_unparse_fragment_node(arg) for arg in node.args}
-        scope_names = self.scope_stack[-1] if self.scope_stack else set()
+        scope_names = (self.scope_stack[-1] if self.scope_stack else set()) | self.global_names
         current_function = self.function_stack[-1] if self.function_stack else None
         in_triton_function = current_function in self.triton_function_names
         insert_at = min(self.kernel_argument_insert_index.get(kernel_name, len(node.args)), len(node.args))
@@ -780,7 +785,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
                 source_expr = py_ast.Name(id=argument.arg_name, ctx=py_ast.Load())
             elif not _loaded_names(source_expr) <= scope_names:
                 if argument.arg_name not in scope_names:
-                    continue
+                    raise ValueError(f"Cannot forward {argument.arg_name} to {kernel_name}: unresolved {_loaded_names(source_expr) - scope_names}")
                 source_expr = py_ast.Name(id=argument.arg_name, ctx=py_ast.Load())
             if not _loaded_names(source_expr) <= scope_names:
                 continue
@@ -865,7 +870,7 @@ class _SpliceRenderer(py_ast.NodeTransformer):
         while changed:
             changed = False
             for function_name, function in functions.items():
-                scope_names = self._function_scope_names(function)
+                scope_names = self._function_scope_names(function) | self.global_names
                 in_triton_function = function_name in self.triton_function_names
                 for callee_name in self._called_function_names(function):
                     for argument in self.kernel_arguments.get(callee_name, ()):

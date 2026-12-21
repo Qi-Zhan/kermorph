@@ -38,6 +38,10 @@ class DeltaRegion:
     target_consumer_op: str
     # Topologically ordered target-only nodes that implement the delta.
     target_nodes: tuple[str, ...]
+    # Pure bypass: reconnect an existing operand, without introducing a helper.
+    source_bypass_op: str | None = None
+    source_bypass_inputs: tuple[str, ...] = ()
+    bypass_arg_index: int = 0
 
     def summary(self) -> dict:
         return {
@@ -50,6 +54,9 @@ class DeltaRegion:
             "target_consumer_role": self.target_consumer_role,
             "target_consumer_op": self.target_consumer_op,
             "target_nodes": list(self.target_nodes),
+            "source_bypass_op": self.source_bypass_op,
+            "source_bypass_inputs": list(self.source_bypass_inputs),
+            "bypass_arg_index": self.bypass_arg_index,
         }
 
 
@@ -188,8 +195,43 @@ def find_replacement_regions(overlay: OverlayGraph) -> list[DeltaRegion]:
                         tuple(target_nodes),
                     )
 
+    regions.extend(_find_operand_bypasses(overlay, source_only))
     _append_output_tail_regions(overlay, target_only, regions, seen)
     return regions
+
+
+def _find_operand_bypasses(overlay: OverlayGraph, source_only: set[str]) -> list[DeltaRegion]:
+    """Recognize an operand bypass only when every use is explicitly rewired.
+
+    Source-only operators with surviving/different consumers are not globally
+    deleted. Longer paths remain unsupported rather than being guessed.
+    """
+    result = []
+    for name in sorted(source_only, key=lambda n: overlay.source.nodes[n].topo_index):
+        node = overlay.source.nodes[name]
+        incoming = sorted(overlay.source.in_edges.get(name, ()), key=lambda e: e.role)
+        outgoing = overlay.source.out_edges.get(name, ())
+        if not outgoing or len(incoming) != 2 or [e.role for e in incoming] != ["arg:0", "arg:1"]:
+            continue
+        for index, edge in enumerate(incoming):
+            target_anchor = overlay.matches.get(edge.src)
+            if target_anchor is None:
+                continue
+            if not all(consumer.dst in overlay.matches and
+                       overlay.target.has_edge(target_anchor, overlay.matches[consumer.dst], consumer.role)
+                       for consumer in outgoing):
+                continue
+            consumer = outgoing[0]
+            result.append(DeltaRegion(
+                kind="bypass", source_anchor=edge.src, target_anchor=target_anchor,
+                source_consumer=consumer.dst, target_consumer=overlay.matches[consumer.dst],
+                target_output=target_anchor, target_consumer_role=consumer.role,
+                target_consumer_op=overlay.target.nodes[overlay.matches[consumer.dst]].target_name,
+                target_nodes=(), source_bypass_op=node.target_name,
+                source_bypass_inputs=tuple(e.src for e in incoming), bypass_arg_index=index,
+            ))
+            break
+    return result
 
 
 def _append_output_tail_regions(
@@ -431,11 +473,7 @@ def lower_view_subgraph_to_loop_body(subgraph: DeltaSubgraph) -> InductorLoopBod
     if not call_nodes:
         return None
     if not all(_is_supported_view_target(node.target) for node in call_nodes):
-        if any(_is_view_target(node.target) for node in call_nodes):
-            unsupported = sorted({_target_name(node.target) for node in call_nodes})
-            raise UnsupportedViewLoweringError(
-                "unsupported view-only delta subgraph ops: " + ", ".join(unsupported)
-            )
+        # Mixed view/arithmetic graphs belong to general Inductor lowering.
         return None
 
     env: dict[Node, _ViewValue] = {}

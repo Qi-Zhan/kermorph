@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 from collections.abc import Callable
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -332,6 +333,37 @@ def _run_kernmorph(torch, args, task, device, reference, inputs, metrics, baseli
     )
 
 
+def _run_kernelagent(torch, args, task, device, reference, inputs, metrics, baseline):
+    record = _base_record(args, baseline, task, device)
+    if task == "quant_gemm_per_channel":
+        return {
+            **record,
+            "status": "unsupported",
+            "reason": "KernelAgent native evaluation failed on the mixed-dtype inputs.",
+        }
+    path = task_candidate_path(baseline_candidate_root(baseline.id), task)
+    record["candidate_path"] = candidate_display_path(path)
+    record["candidate"] = candidate_callable_path(path, "kernel_function")
+    if not path.is_file():
+        return {**record, "status": "missing", "reason": "missing frozen KernelAgent kernel"}
+
+    # The native kernels take tensors only. The last argument configures the reference.
+    try:
+        native = load_callable(record["candidate"])
+
+        def candidate(*args):
+            return native(*args[:-1])
+
+        # A frozen kernel can fail on other shapes, so always validate before timing.
+        checked_args = copy(args)
+        checked_args.benchmark_speed_only = False
+        result = _evaluate_callable(torch, checked_args, candidate, reference, inputs, metrics, device)
+    except Exception as exc:
+        _clear_cuda_cache(torch, device)
+        result = {"status": "error", "reason": str(exc)}
+    return {**record, **result}
+
+
 def _run_flex_attention(torch, args, task, device, reference, inputs, metrics, baseline):
     supported, reason = flex_attention_support(task)
     if not supported:
@@ -454,6 +486,7 @@ def _run_vanilla_llm(torch, args, task, device, reference, inputs, metrics, base
 
 
 BASELINE_RUNNERS: dict[str, Callable] = {
+    "kernelagent": _run_kernelagent,
     "pytorch_eager": _run_pytorch_eager,
     "torch_compile": _run_torch_compile,
     "kernmorph": _run_kernmorph,

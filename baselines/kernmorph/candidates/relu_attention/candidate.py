@@ -47,7 +47,7 @@ def _attn_fwd_inner(acc, l_i, m_i, q, desc_k, desc_v, offset_y, sm_scale, __km_s
         offsetv_y = offset_y * HEAD_DIM + lo
     else:
         offsetv_y = offset_y + lo
-    for start_n in tl.range(lo, hi, BLOCK_N, warp_specialize=warp_specialize):
+    for start_n in tl.range(lo, tl.minimum(hi, start_m * BLOCK_M + BLOCK_M), BLOCK_N, warp_specialize=warp_specialize):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         k = desc_k.load([offsetk_y, 0]).T
         qk = tl.dot(q, k)

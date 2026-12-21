@@ -82,6 +82,7 @@ class SynthesisInputs:
     delta_lowerings: tuple[DeltaLowering, ...]
     scalar_env: ScalarEnvironment = ScalarEnvironment()
     artifact_adapters: tuple[ArtifactAdapter, ...] = ()
+    semantic_delta_present: bool = False
 
     def summary(self) -> dict:
         return {
@@ -277,9 +278,14 @@ class SourcePatchCandidateGenerator:
     def __init__(self, config: SynthesisConfig | None = None, stats: SynthesisStats | None = None) -> None:
         self.config = config or SynthesisConfig()
         self.stats = stats
+        self.diagnostics: dict[str, Any] = {}
 
     def generate(self, inputs: SynthesisInputs, function_name: str) -> Iterable[ProgramCandidate]:
+        # A later run must not mutate a previous result's diagnostic record.
+        self.diagnostics = {}
         if not inputs.delta_lowerings:
+            if inputs.semantic_delta_present:
+                raise UnsupportedSynthesisError("graph changes have no supported delta region; refusing no_delta candidate")
             patch = SynthesisPatch(splices=(), metadata={"strategy": "no_delta"})
             yield ProgramCandidate(
                 name="no_delta_source",
@@ -290,7 +296,7 @@ class SourcePatchCandidateGenerator:
             return
 
         for index, patch in enumerate(
-            enumerate_synthesis_patches(inputs, function_name=function_name, config=self.config, stats=self.stats)
+            enumerate_synthesis_patches(inputs, function_name=function_name, config=self.config, stats=self.stats, diagnostics=self.diagnostics)
         ):
             if self.stats is not None:
                 self.stats.rendered_candidates += 1
@@ -490,6 +496,7 @@ class ProgramSynthesisLoop:
                         reason=f"candidate limit reached: {self.config.max_candidates}",
                         attempts=tuple(attempts),
                         stats=self.stats.summary() if self.stats is not None else None,
+                        diagnostics=getattr(self.generator, "diagnostics", None),
                     )
                 verification = self.verifier.verify(candidate, inputs, function_name)
                 if self.stats is not None:
@@ -509,6 +516,7 @@ class ProgramSynthesisLoop:
                         verification=verification.summary(),
                         attempts=tuple(attempts),
                         stats=self.stats.summary() if self.stats is not None else None,
+                        diagnostics=getattr(self.generator, "diagnostics", None),
                     )
         except UnsupportedSynthesisError as exc:
             return CandidateSynthesis(
@@ -516,6 +524,7 @@ class ProgramSynthesisLoop:
                 reason=str(exc),
                 attempts=tuple(attempts),
                 stats=self.stats.summary() if self.stats is not None else None,
+                diagnostics=getattr(self.generator, "diagnostics", None),
             )
 
         reason = "candidate generator produced no candidates" if not attempts else "no candidate passed verification"
@@ -524,6 +533,7 @@ class ProgramSynthesisLoop:
             reason=reason,
             attempts=tuple(attempts),
             stats=self.stats.summary() if self.stats is not None else None,
+            diagnostics=getattr(self.generator, "diagnostics", None),
         )
 
 
@@ -551,6 +561,7 @@ class CandidateSynthesis:
     verification: dict | None = None
     attempts: tuple[dict[str, Any], ...] = ()
     stats: dict[str, Any] | None = None
+    diagnostics: dict[str, Any] | None = None
 
     def summary(self) -> dict:
         result: dict[str, Any] = {"status": self.status}
@@ -560,6 +571,8 @@ class CandidateSynthesis:
             result["verification"] = self.verification
         if self.attempts:
             result["attempts"] = list(self.attempts)
+        if self.diagnostics is not None:
+            result["diagnostics"] = self.diagnostics
         if self.stats:
             result["stats"] = self.stats
         return result
@@ -611,6 +624,7 @@ def enumerate_synthesis_patches(
     function_name: str,
     config: SynthesisConfig | None = None,
     stats: SynthesisStats | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> Iterable[SynthesisPatch]:
     """Enumerate source value-flow splice candidates from compiled delta programs."""
     del function_name
@@ -619,6 +633,8 @@ def enumerate_synthesis_patches(
     source_values = build_source_value_graph(inputs.source_program)
     yielded_signatures: set[str] = set()
     groups, failures = _collect_splice_groups(inputs, source_bindings, source_values, config)
+    if diagnostics is not None:
+        diagnostics.update(_region_binding_diagnostics(inputs, groups, failures))
     if stats is not None:
         stats.delta_groups = len(groups)
         stats.splice_options = sum(len(group.options) for group in groups)
@@ -789,7 +805,23 @@ def _collect_splice_groups(
     failures: list[str] = []
     emitted_target_outputs: set[str] = set()
     for lowering_index, lowering in enumerate(inputs.delta_lowerings):
+        if lowering.region.kind == "bypass":
+            if config.ablation == "insertion_only":
+                failures.append("insertion-only ablation disables operand bypass")
+                continue
+            from kernmorph.bypass import compile_operand_bypass
+            splices = compile_operand_bypass(inputs.source_program, source_values, inputs.correspondence, lowering.region)
+            if not splices:
+                failures.append(f"{lowering.region.source_bypass_op}: no proven operand bypass bindings")
+            else:
+                groups.append(_LoweringSpliceGroup(
+                    group_key=(lowering_index, 0), lowering_index=lowering_index,
+                    lowering=lowering, computation=None, helper_functions=(),
+                    options=(_SpliceOption(splices=splices),),
+                ))
+            continue
         if lowering.loop_body is None and lowering.loop_program is None:
+            failures.append(f"{lowering.region.target_output}: lowering unavailable: {lowering.reason or 'no compiled delta'}")
             continue
         if lowering.region.target_output in emitted_target_outputs:
             continue
@@ -860,7 +892,7 @@ def _collect_splice_groups(
             )
             helper_name = _fresh_helper_name(inputs.source_program, lowering_index)
             helper_function = _compile_delta_helper_function(helper_name, computation)
-        except UnsupportedDeltaSemanticsError as exc:
+        except (UnsupportedDeltaSemanticsError, UnsupportedSynthesisError) as exc:
             failures.append(f"{lowering.region.target_output}: {exc}")
             continue
 
@@ -971,7 +1003,7 @@ def _collect_splice_groups(
 
         failures.append(
             f"{lowering.region.target_output}: "
-            + (branch_failures[0] if branch_failures else "no source binding candidates for compiled delta")
+            + ("; ".join(dict.fromkeys(branch_failures)) if branch_failures else "no source binding candidates for compiled delta")
         )
     return groups, failures
 
@@ -1225,7 +1257,8 @@ def _patch_from_selection(
         helper_functions=helper_functions,
         kernel_arguments=kernel_arguments,
         loop_refinements=loop_refinements,
-        metadata={**metadata, "ablation": config.ablation},
+        metadata={**metadata, "ablation": config.ablation,
+                  "region_selection": _region_selection_diagnostics(inputs, selection)},
     )
 
 
@@ -2809,10 +2842,12 @@ def _source_value_edge_stage_bindings(
         origin = origins.get(buffer)
         if origin is None:
             if edge.placement == "before_consumer":
+                _require_identity_anchor_access(computation, buffer)
                 bindings[placeholder] = _slot_value_expr(edge.slot)
                 continue
             raise UnsupportedSynthesisError(f"source value edge cannot bind internal buffer {buffer!r}")
         if origin == lowering.region.target_anchor:
+            _require_identity_anchor_access(computation, buffer)
             source_expr = source_values_by_external_arg.get(
                 _external_tensor_arg_name(inputs, origin) or ""
             )
@@ -2823,6 +2858,7 @@ def _source_value_edge_stage_bindings(
             continue
         source_expr = source_values_by_external_arg.get(external_arg)
         if source_expr is not None:
+            _require_identity_anchor_access(computation, buffer)
             bindings[placeholder] = copy.deepcopy(source_expr)
         else:
             arg_name, kernel_argument = _kernel_arg_for_source_value_edge_external_tensor(inputs, edge, external_arg)
@@ -4515,6 +4551,7 @@ def _compile_delta_helper_function(helper_name: str, computation: DeltaComputati
 
 
 def _helper_parameter_names(computation: DeltaComputation) -> list[str]:
+    _require_single_access_per_buffer(computation)
     return [
         *(_load_placeholder(buffer) for buffer in sorted(_collect_load_buffers(computation.value))),
         *(_index_placeholder(symbol) for symbol in sorted(_collect_index_symbols(computation.value))),
@@ -4623,6 +4660,7 @@ def _load_bindings_for_slot(
     if not buffer_origins:
         if len(load_buffers) > 1:
             raise UnsupportedSynthesisError(f"multiple delta input buffers are not bound yet: {load_buffers}")
+        _require_identity_anchor_access(computation, load_buffers[0])
         return {_load_placeholder(load_buffers[0]): _slot_value_expr(slot)}, ()
 
     bindings: dict[str, ast.expr] = {}
@@ -4643,6 +4681,7 @@ def _load_bindings_for_slot(
         if origin is None:
             raise UnsupportedSynthesisError(f"no delta input origin for load buffer {buffer!r}")
         if origin == lowering.region.target_anchor:
+            _require_identity_anchor_access(computation, buffer)
             bindings[placeholder] = _slot_value_expr(slot)
             visiting.remove(buffer)
             return
@@ -6008,3 +6047,49 @@ def _torch_dtype_label(dtype: torch.dtype) -> str:
     if dtype not in labels:
         raise ValueError(f"unsupported witness dtype for metrics.compare: {dtype}")
     return labels[dtype]
+
+
+def _require_single_access_per_buffer(computation: DeltaComputation) -> None:
+    """A by-value helper argument cannot represent two different memory reads.
+
+    Reject unsupported access multiplicity before replacing loads with helper
+    parameters. Keep repeated uses of the exact same access legal.
+    """
+    for buffer in sorted(_collect_load_buffers(computation.value)):
+        indexes = _load_index_exprs_for_buffer(computation.value, buffer)
+        if any(index != indexes[0] for index in indexes[1:]):
+            raise UnsupportedSynthesisError(
+                f"unsupported load access: buffer {buffer!r} has distinct indexes; "
+                "by-value helper binding requires one access per buffer")
+
+
+def _require_identity_anchor_access(computation: DeltaComputation, buffer: str) -> None:
+    _require_single_access_per_buffer(computation)
+    indexes = _load_index_exprs_for_buffer(computation.value, buffer)
+    if not indexes or any(index != computation.store_index for index in indexes):
+        raise UnsupportedSynthesisError(
+            f"unsupported anchor access: buffer {buffer!r} is reindexed; "
+            "cannot substitute an existing source value without an access mapping")
+
+
+def _region_binding_diagnostics(inputs, groups, failures):
+    regions = []
+    for index, lowering in enumerate(inputs.delta_lowerings):
+        options = sum(len(group.options) for group in groups if group.lowering_index == index)
+        regions.append({"index": index, "region": lowering.region.summary(),
+                        "lowering_status": lowering.status,
+                        "lowering_reason": lowering.reason,
+                        "splice_options": options,
+                        "status": "options_available" if options else "no_options"})
+    return {"regions": regions, "binding_failures": list(failures),
+            "regions_without_options": [r["index"] for r in regions if not r["splice_options"]],
+            "scope": "Extracted regions and enumerated options, not a proof of semantic coverage."}
+
+
+def _region_selection_diagnostics(inputs, selection):
+    selected = sorted({item.group.lowering_index for item in selection})
+    missing = sorted(set(range(len(inputs.delta_lowerings))) - set(selected))
+    return {"selected_region_indexes": selected, "unselected_region_indexes": missing,
+            "status": "partial_region_selection" if missing else "all_extracted_regions_selected",
+            "scope": "Structural selection only; overlapping regions may be alternatives, "
+                     "and selecting a region does not prove full target semantics. Validation is required."}

@@ -44,6 +44,12 @@ BUILTIN_BASELINES: dict[str, BaselineSpec] = {
         kind="compiler",
         description="PyTorch FlexAttention baseline for attention variants.",
     ),
+    "kernelagent": BaselineSpec(
+        id="kernelagent",
+        display_name="KernelAgent",
+        kind="llm",
+        description="Frozen KernelAgent kernel evaluated without a new search.",
+    ),
     "kernmorph": BaselineSpec(
         id="kernmorph",
         display_name="KernMorph",

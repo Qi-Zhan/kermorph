@@ -1,0 +1,22 @@
+[
+  {
+    "case": "layernorm_to_rmsnorm",
+    "function": "_layer_norm_fwd_fused",
+    "upstream_body_unchanged": true
+  },
+  {
+    "case": "gelu_to_packed_swiglu",
+    "function": "gelu_functor",
+    "upstream_body_unchanged": true
+  },
+  {
+    "case": "gelu_to_packed_swiglu",
+    "function": "gelu_kernel",
+    "upstream_body_unchanged": true
+  },
+  {
+    "case": "perchannel_to_groupwise_gemm",
+    "kernel_unchanged": true,
+    "adapter": "source consumes scale_table[0] as original channel scales"
+  }
+]

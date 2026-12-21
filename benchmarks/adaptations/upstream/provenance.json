@@ -1,0 +1,27 @@
+{
+  "triton": {
+    "commit": "c817b9b63d40ead1ed023b7663f5ea14f676f4bc",
+    "tag": "v3.4.0"
+  },
+  "deepspeed": {
+    "commit": "e8ed7419ed40306100f0454bf85c6f4cc4d55f34"
+  },
+  "files": [
+    {
+      "name": "triton-layer-norm.py",
+      "url": "https://raw.githubusercontent.com/triton-lang/triton/c817b9b63d40ead1ed023b7663f5ea14f676f4bc/python/tutorials/05-layer-norm.py"
+    },
+    {
+      "name": "triton-LICENSE",
+      "url": "https://raw.githubusercontent.com/triton-lang/triton/c817b9b63d40ead1ed023b7663f5ea14f676f4bc/LICENSE"
+    },
+    {
+      "name": "deepspeed-gelu.py",
+      "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/e8ed7419ed40306100f0454bf85c6f4cc4d55f34/deepspeed/ops/transformer/inference/triton/gelu.py"
+    },
+    {
+      "name": "deepspeed-LICENSE",
+      "url": "https://raw.githubusercontent.com/deepspeedai/DeepSpeed/e8ed7419ed40306100f0454bf85c6f4cc4d55f34/LICENSE"
+    }
+  ]
+}

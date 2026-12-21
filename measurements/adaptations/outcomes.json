@@ -1,0 +1,522 @@
+{
+  "layernorm_to_rmsnorm": {
+    "status": "heldout_passed",
+    "native_synthesis_seconds": 0.868944276124239,
+    "heldout": {
+      "candidate_sha256": "246cfb1abb521414ee6adcd656bedcb8ddf11d814f5e650cc0a2b3c561756fe2",
+      "planned": 120,
+      "executed": 120,
+      "passed": 120,
+      "all_passed": true
+    },
+    "preflight": {
+      "checks": [
+        {
+          "label": "witness",
+          "shape": [
+            4,
+            64
+          ],
+          "input_dtype": "fp32",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 4.76837158203125e-07,
+            "max_relative_error": 1.6185908862098586e-06,
+            "violating_elements": 0,
+            "elements": 256,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 0.7427632212638855,
+            "max_relative_error": 10.141118049621582,
+            "violating_elements": 256,
+            "elements": 256,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "violating_elements": 0,
+            "elements": 256,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          }
+        },
+        {
+          "label": "native_acceptance",
+          "shape": [
+            8,
+            128
+          ],
+          "input_dtype": "fp16",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "violating_elements": 0,
+            "elements": 1024,
+            "atol": 0.004,
+            "rtol": 0.004
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.39453125,
+            "max_relative_error": 480.3448791503906,
+            "violating_elements": 959,
+            "elements": 1024,
+            "atol": 0.004,
+            "rtol": 0.004
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "violating_elements": 0,
+            "elements": 1024,
+            "atol": 0.004,
+            "rtol": 0.004
+          }
+        }
+      ],
+      "source_and_oracle_pass": true,
+      "negative_control_discriminates": true,
+      "complete": true,
+      "reference_contract": {
+        "executed": 120,
+        "passed": 120,
+        "all_passed": true
+      }
+    }
+  },
+  "gelu_to_packed_swiglu": {
+    "status": "synthesis_failure",
+    "failed_stage": "synthesis",
+    "native_synthesis_seconds": 0.9775357227772474,
+    "preflight": {
+      "checks": [
+        {
+          "label": "witness",
+          "shape": [
+            4,
+            64
+          ],
+          "input_dtype": "fp32",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 2.384185791015625e-07,
+            "max_relative_error": 4.2797517380677164e-05,
+            "violating_elements": 0,
+            "elements": 512,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": false,
+            "actual_shape": [
+              4,
+              128
+            ],
+            "expected_shape": [
+              4,
+              64
+            ]
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 2.384185791015625e-07,
+            "max_relative_error": 1.761677310696541e-07,
+            "violating_elements": 0,
+            "elements": 256,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          },
+          "cropped_gelu_negative_control": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 6.205428123474121,
+            "max_relative_error": 585.1309204101562,
+            "violating_elements": 256,
+            "elements": 256,
+            "atol": 0.0002,
+            "rtol": 0.0002
+          }
+        },
+        {
+          "label": "native_acceptance",
+          "shape": [
+            8,
+            128
+          ],
+          "input_dtype": "fp16",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 3.814697265625e-06,
+            "max_relative_error": 0.0007418397581204772,
+            "violating_elements": 0,
+            "elements": 2048,
+            "atol": 0.004,
+            "rtol": 0.004
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": false,
+            "actual_shape": [
+              8,
+              256
+            ],
+            "expected_shape": [
+              8,
+              128
+            ]
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.0,
+            "max_relative_error": 0.0,
+            "violating_elements": 0,
+            "elements": 1024,
+            "atol": 0.004,
+            "rtol": 0.004
+          },
+          "cropped_gelu_negative_control": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 5.6171875,
+            "max_relative_error": 1098.7822265625,
+            "violating_elements": 1004,
+            "elements": 1024,
+            "atol": 0.004,
+            "rtol": 0.004
+          }
+        }
+      ],
+      "source_and_oracle_pass": true,
+      "negative_control_discriminates": true,
+      "complete": true,
+      "reference_contract": {
+        "executed": 120,
+        "passed": 120,
+        "all_passed": true
+      }
+    },
+    "binding_failures": [
+      "slice_2: no source binding candidates for compiled delta; pid@kernel:gelu_kernel/body/stmt:0/assign:pid: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; block_start@kernel:gelu_kernel/body/stmt:1/assign:block_start: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; offsets@kernel:gelu_kernel/body/stmt:2/assign:offsets: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; mask@kernel:gelu_kernel/body/stmt:3/assign:mask: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; x@kernel:gelu_kernel/body/stmt:4/assign:x: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; no source expression binding candidates for compiled delta; tl.program_id(axis=0)@kernel:gelu_kernel/body/stmt:0/assign:pid/value/call:tl.program_id: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; tl@kernel:gelu_kernel/body/stmt:0/assign:pid/value/call:tl.program_id/func/value/name:tl: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; pid * BLOCK_SIZE@kernel:gelu_kernel/body/stmt:1/assign:block_start/value/binop:Mult: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; pid@kernel:gelu_kernel/body/stmt:1/assign:block_start/value/binop:Mult/left/name:pid: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; BLOCK_SIZE@kernel:gelu_kernel/body/stmt:1/assign:block_start/value/binop:Mult/right/name:BLOCK_SIZE: unsupported anchor access: buffer 'arg0_1' is reindexed; cannot substitute an existing source value without an access mapping; no source integer constants available for compiled delta constants",
+      "mul: no source integer constants available for compiled delta constants"
+    ]
+  },
+  "perchannel_to_groupwise_gemm": {
+    "status": "synthesis_failure",
+    "failed_stage": "synthesis",
+    "native_synthesis_seconds": 1.4836546210572124,
+    "preflight": {
+      "checks": [
+        {
+          "label": "witness",
+          "shape": [
+            32,
+            128,
+            64,
+            32
+          ],
+          "input_dtype": "fp32",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 2.6702880859375e-05,
+            "max_relative_error": 6.275458144955337e-05,
+            "violating_elements": 0,
+            "elements": 2048,
+            "atol": 0.002,
+            "rtol": 0.002
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 33.9938850402832,
+            "max_relative_error": 41972.58984375,
+            "violating_elements": 2039,
+            "elements": 2048,
+            "atol": 0.002,
+            "rtol": 0.002
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 1.1444091796875e-05,
+            "max_relative_error": 0.0036630036775022745,
+            "violating_elements": 0,
+            "elements": 2048,
+            "atol": 0.002,
+            "rtol": 0.002
+          }
+        },
+        {
+          "label": "native_acceptance",
+          "shape": [
+            64,
+            256,
+            128,
+            64
+          ],
+          "input_dtype": "fp16",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.015625,
+            "max_relative_error": 0.0008503401186317205,
+            "violating_elements": 0,
+            "elements": 8192,
+            "atol": 0.02,
+            "rtol": 0.02
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 48.671875,
+            "max_relative_error": 3021.61083984375,
+            "violating_elements": 7887,
+            "elements": 8192,
+            "atol": 0.02,
+            "rtol": 0.02
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 3.0517578125e-05,
+            "max_relative_error": 0.0007710100035183132,
+            "violating_elements": 0,
+            "elements": 8192,
+            "atol": 0.02,
+            "rtol": 0.02
+          }
+        }
+      ],
+      "source_and_oracle_pass": true,
+      "negative_control_discriminates": true,
+      "complete": true,
+      "reference_contract": {
+        "executed": 120,
+        "passed": 120,
+        "all_passed": true
+      }
+    },
+    "binding_failures": [
+      "index: no source integer constants available for compiled delta constants"
+    ]
+  },
+  "attention_qknorm": {
+    "status": "synthesis_failure",
+    "failed_stage": "synthesis",
+    "native_synthesis_seconds": 3.386515798047185,
+    "preflight": {
+      "checks": [
+        {
+          "label": "witness",
+          "shape": [
+            1,
+            2,
+            2,
+            64,
+            32
+          ],
+          "input_dtype": "fp32",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": false,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 0.0006512701511383057,
+            "max_relative_error": 0.48262739181518555,
+            "violating_elements": 0,
+            "elements": 4096,
+            "atol": 0.03,
+            "rtol": 0.03
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": false,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 0.6532824635505676,
+            "max_relative_error": 1236.3411865234375,
+            "violating_elements": 2999,
+            "elements": 4096,
+            "atol": 0.03,
+            "rtol": 0.03
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float32",
+            "expected_dtype": "torch.float32",
+            "finite": true,
+            "max_abs_error": 8.940696716308594e-08,
+            "max_relative_error": 0.00022982289374340326,
+            "violating_elements": 0,
+            "elements": 4096,
+            "atol": 0.0005,
+            "rtol": 0.0005
+          }
+        },
+        {
+          "label": "native_acceptance",
+          "shape": [
+            1,
+            4,
+            4,
+            128,
+            64
+          ],
+          "input_dtype": "fp16",
+          "source_matches_source_reference": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.00048828125,
+            "max_relative_error": 7.514285564422607,
+            "violating_elements": 0,
+            "elements": 32768,
+            "atol": 0.03,
+            "rtol": 0.03
+          },
+          "unmodified_source_matches_target": {
+            "passed": false,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 0.6383056640625,
+            "max_relative_error": 11493.3740234375,
+            "violating_elements": 23073,
+            "elements": 32768,
+            "atol": 0.03,
+            "rtol": 0.03
+          },
+          "target_matches_independent_oracle": {
+            "passed": true,
+            "shape_ok": true,
+            "dtype_ok": true,
+            "actual_dtype": "torch.float16",
+            "expected_dtype": "torch.float16",
+            "finite": true,
+            "max_abs_error": 6.103515625e-05,
+            "max_relative_error": 0.0019157087663188577,
+            "violating_elements": 0,
+            "elements": 32768,
+            "atol": 0.03,
+            "rtol": 0.03
+          }
+        }
+      ],
+      "source_and_oracle_pass": true,
+      "negative_control_discriminates": true,
+      "complete": true,
+      "reference_contract": {
+        "executed": 48,
+        "passed": 48,
+        "all_passed": true
+      }
+    },
+    "binding_failures": [
+      "mul_2: no source binding candidates for compiled delta",
+      "div_1: output delta has no source call expression slot",
+      "div: output delta has no source call expression slot"
+    ]
+  }
+}

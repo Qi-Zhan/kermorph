@@ -222,7 +222,7 @@ def test_default_generator_uses_synthesis_patch_hook(tmp_path, monkeypatch):
     synthesis_inputs = _make_simple_task(tmp_path)
     seen = {}
 
-    def fake_enumerate_synthesis_patches(inputs: SynthesisInputs, function_name: str):
+    def fake_enumerate_synthesis_patches(inputs: SynthesisInputs, function_name: str, config=None, stats=None, diagnostics=None):
         seen["inputs"] = inputs
         seen["function_name"] = function_name
         seen["source_program"] = inputs.source_program

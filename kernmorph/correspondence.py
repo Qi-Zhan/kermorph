@@ -105,6 +105,11 @@ def infer_execution_correspondence(
             used_triton_ids.add(-negative_index)
             matches.append(match)
 
+    existing = {(m.fx_node_id, m.source_node_id) for m in matches}
+    for match in _row_coordinate_matches(fx_values, triton_values):
+        if (match.fx_node_id, match.source_node_id) not in existing:
+            matches.append(match)
+            existing.add((match.fx_node_id, match.source_node_id))
     return ExecutionCorrespondence(matches=matches)
 
 
@@ -182,3 +187,53 @@ def _as_array(value: Any) -> np.ndarray | None:
 def _interesting_loop_vars(loop_vars: dict[str, Any]) -> dict[str, Any]:
     keys = ("start_m", "start_n", "BLOCK_M", "BLOCK_N", "HEAD_DIM", "N_CTX")
     return {key: loop_vars[key] for key in keys if key in loop_vars}
+
+
+def _row_coordinate_matches(fx_values: FxValueCapture, triton_values: ValueCapture):
+    """Match a row-per-program layout, checked across distinct program IDs.
+
+    The grid establishes the leading coordinate; no arbitrary rank reshaping
+    or search for a numerically convenient row is allowed. This is runtime
+    evidence, not a semantic equivalence proof. Padded tails are not inferred.
+    """
+    groups = {}
+    for snapshot in triton_values.snapshots:
+        if snapshot.source_node_id is not None:
+            groups.setdefault(snapshot.source_node_id, []).append(snapshot)
+    for fx in fx_values.snapshots:
+        value = _as_array(fx.value)
+        if value is None or value.ndim != 2 or value.shape[0] < 2:
+            continue
+        rows, width = value.shape
+        for node_id, snapshots in groups.items():
+            if len({s.program_id for s in snapshots}) < 2:
+                continue
+            errors = []
+            for snapshot in snapshots:
+                if snapshot.grid != (rows, 1, 1) or snapshot.program_id is None:
+                    break
+                row, p1, p2 = snapshot.program_id
+                tile = _as_array(snapshot.value)
+                if p1 or p2 or not 0 <= row < rows or tile is None:
+                    break
+                if tile.shape != (width,) and not (width == 1 and tile.shape == ()):
+                    break
+                expected = value[row] if tile.ndim else value[row, 0]
+                if not np.all(np.isfinite(tile)) or not np.all(np.isfinite(expected)):
+                    break
+                if not np.allclose(tile, expected, rtol=1e-5, atol=1e-6):
+                    break
+                errors.append(_max_error(tile, expected))
+            else:
+                snapshot = snapshots[0]
+                yield ExecutionMatch(
+                    fx_node_id=fx.node_name, source_node_id=node_id,
+                    value_error=max(errors), match_kind="row_coordinate",
+                    program_id=snapshot.program_id, loop_vars=dict(snapshot.loop_vars),
+                    debug={"source_name": snapshot.assigned_name or snapshot.name,
+                           "source_fn": snapshot.fn_name, "source_line": snapshot.line,
+                           "source_expr_id": snapshot.source_expr_id,
+                           "shape": list(snapshot.shape), "dtype": snapshot.dtype,
+                           "logical_row": "program_id(0)",
+                           "checked_program_ids": sorted({s.program_id for s in snapshots})},
+                )

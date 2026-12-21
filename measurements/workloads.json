@@ -1,0 +1,1089 @@
+{
+  "attention_tasks": [
+    "causal",
+    "prefix_lm",
+    "global_sliding_window",
+    "share_question_mask",
+    "causal_blockwise_mask",
+    "sliding_window",
+    "softcap",
+    "relative_position",
+    "relu_attention",
+    "sigmoid_attention",
+    "combo"
+  ],
+  "non_attention_tasks": [
+    "matmul_bias_gelu",
+    "quant_gemm_per_channel",
+    "rmsnorm_residual_affine",
+    "softmax_masked_log",
+    "stencil_boundary_relu",
+    "embedding_position_pool",
+    "moe_grouped_gemm_gate"
+  ],
+  "points": [
+    {
+      "task": "causal",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "prefix_lm",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "global_sliding_window",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "share_question_mask",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "causal_blockwise_mask",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sliding_window",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softcap",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relative_position",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "relu_attention",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "sigmoid_attention",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "combo",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "matmul_bias_gelu",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "quant_gemm_per_channel",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "rmsnorm_residual_affine",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "softmax_masked_log",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "stencil_boundary_relu",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 10,
+      "repeat": 50
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "embedding_position_pool",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama2_7b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama2_7b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama2_7b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "qwen2_5_72b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "qwen2_5_72b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "qwen2_5_72b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama3_1_405b",
+      "seq_len": 1024,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama3_1_405b",
+      "seq_len": 2048,
+      "warmup": 5,
+      "repeat": 20
+    },
+    {
+      "task": "moe_grouped_gemm_gate",
+      "model": "llama3_1_405b",
+      "seq_len": 4096,
+      "warmup": 5,
+      "repeat": 20
+    }
+  ],
+  "heldout_seeds": [
+    1009,
+    2027,
+    3037
+  ],
+  "timing_seed": 17
+}
