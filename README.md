@@ -95,6 +95,8 @@ uv run python benchmarks/runners/run_rq3.py \
   --output results/rq3.jsonl --table-output results/rq3.md
 ```
 
-## Source attribution
+## License and source attribution
+
+KMORPH is released under the [MIT License](LICENSE). Third-party code remains subject to its original licenses.
 
 See the [benchmark provenance](benchmarks/tasks/PROVENANCE.md) and [adaptation sources](benchmarks/adaptations/upstream/provenance.json). The adapted LayerNorm and GELU code includes local wrappers. The upstream [Triton](benchmarks/adaptations/upstream/triton-LICENSE) and [DeepSpeed](benchmarks/adaptations/upstream/deepspeed-LICENSE) notices accompany these files.

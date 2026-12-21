@@ -1,7 +1,8 @@
 [project]
-name = "triton-kernel-variant-benchmarks"
+name = "kmorph"
 version = "0.1.0"
-description = "CuBridge-style benchmark scaffold for non-LLM Triton kernel adaptation."
+description = "KMORPH adapts optimized Triton kernels to changes in PyTorch specifications through differential program synthesis."
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,10 +16,6 @@ dependencies = [
 
 [tool.uv]
 package = false
-
-[[tool.uv.index]]
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

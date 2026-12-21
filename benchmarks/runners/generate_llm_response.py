@@ -6,7 +6,6 @@ import json
 import os
 import sys
 import time
-import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -27,17 +26,11 @@ DEFAULT_MAX_TOKENS = 32768
 
 
 def load_openai_compatible_config(model: str | None, base_url: str | None, api_key: str | None) -> tuple[str, str, str]:
-    """Resolve model/base URL/API key from CLI, environment, then Codex config."""
+    """Use explicit command-line arguments first, then environment variables."""
 
-    codex_config, codex_auth = _load_codex_config(), _load_codex_auth()
-    resolved_model = model or os.environ.get("OPENAI_MODEL") or codex_config.get("model")
-    resolved_base_url = (
-        base_url
-        or os.environ.get("OPENAI_BASE_URL")
-        or os.environ.get("OPENAI_API_BASE")
-        or _codex_base_url(codex_config)
-    )
-    resolved_api_key = api_key or os.environ.get("OPENAI_API_KEY") or codex_auth.get("OPENAI_API_KEY")
+    resolved_model = model or os.environ.get("OPENAI_MODEL")
+    resolved_base_url = base_url or os.environ.get("OPENAI_BASE_URL") or os.environ.get("OPENAI_API_BASE")
+    resolved_api_key = api_key or os.environ.get("OPENAI_API_KEY")
 
     missing = [
         name
@@ -121,31 +114,6 @@ def create_chat_completion(base_url: str, api_key: str, payload: dict[str, Any],
     except OpenAIError as exc:
         raise RuntimeError(f"chat completion failed: {exc}") from exc
     return response.model_dump(mode="json")
-
-
-def _load_codex_config() -> dict[str, Any]:
-    path = Path.home() / ".codex" / "config.toml"
-    if not path.is_file():
-        return {}
-    return tomllib.loads(path.read_text(encoding="utf-8"))
-
-
-def _load_codex_auth() -> dict[str, Any]:
-    path = Path.home() / ".codex" / "auth.json"
-    if not path.is_file():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _codex_base_url(config: dict[str, Any]) -> str | None:
-    provider = config.get("model_provider")
-    providers = config.get("model_providers")
-    if not provider or not isinstance(providers, dict):
-        return None
-    provider_config = providers.get(provider)
-    if not isinstance(provider_config, dict):
-        return None
-    return provider_config.get("base_url")
 
 
 def _display_path(path: Path) -> str:
